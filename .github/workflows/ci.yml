@@ -2,31 +2,164 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, ci-checks]
   pull_request:
+  schedule:
+    - cron: "23 4 * * 1"  # new security problems in packages appear without a push
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   QT_QPA_PLATFORM: offscreen
+  QT_LIBS: libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0t64 ffmpeg
 
 jobs:
-  lint-and-test:
+  lint:
+    name: lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.6.0"
+      - run: ruff check src tests
+      - name: Shell scripts
+        run: shellcheck -S warning scripts/*.sh tests/wayland/run.sh
+
+  test:
+    name: tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package and dev dependencies
+      - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0t64 ffmpeg
-          python -m pip install --upgrade pip
+          sudo apt-get install -y $QT_LIBS
           pip install -e ".[dev,gui]"
-      - name: Lint with ruff
-        run: ruff check src tests
-      - name: Run unit tests
-        run: pytest -q
+      - run: pytest -q
+
+  wayland-desktop:
+    name: Wayland desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install GNOME and the app
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $QT_LIBS gnome-shell mutter dbus-x11 dbus-user-session pipewire wireplumber \
+            xdg-desktop-portal xdg-desktop-portal-gnome gstreamer1.0-pipewire gir1.2-gstreamer-1.0 \
+            at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 gir1.2-gtk-4.0 python3-gi python3-venv fuse3
+          /usr/bin/python3 -m venv .venv
+          .venv/bin/pip install -e .
+      - name: Screen, mouse, keyboard, windows and shortcuts in a real GNOME session
+        env:
+          SKYDIVE_EXT: src/skydive/ubuntu/gnome_extension/skydive@skydive-ubuntu
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/pw"
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- bash -c '
+            pipewire & wireplumber &
+            sleep 2
+            timeout 300 tests/wayland/run.sh .venv/bin/python tests/wayland/check.py'
+
+  installer:
+    name: installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./scripts/install.sh --install-sys-deps
+      - name: The installed command works
+        run: |
+          cd /
+          "$HOME/.local/bin/skydive" --version
+          "$HOME/.local/bin/skydive" doctor --json > "$RUNNER_TEMP/doctor.json" || true
+          python3 -m json.tool "$RUNNER_TEMP/doctor.json"
+
+  package:
+    name: package (.deb and wheel)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev fakeroot python3-venv $QT_LIBS
+          python3 -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" install build
+          "$RUNNER_TEMP/build/bin/python" -m build --outdir dist
+          bash scripts/build-deb.sh
+      - name: The wheel holds the files that are not Python
+        run: |
+          unzip -l dist/*.whl > files.txt
+          for f in gnome_extension/skydive@skydive-ubuntu/extension.js portal_helper.py ubuntu_20_tasks.json starter_workflows/; do
+            grep -q "$f" files.txt || { echo "missing: $f"; exit 1; }
+          done
+      - name: Install, upgrade and remove the .deb
+        run: |
+          want="skydive $(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          sudo apt-get install -y ./dist/*.deb
+          cd /
+          [ "$(skydive --version)" = "$want" ]
+          sudo sed -i 's/^__version__ = .*/__version__ = "old"/' /opt/skydive-ubuntu/.venv/lib/python3*/site-packages/skydive/__init__.py
+          [ "$(skydive --version)" = "skydive old" ]
+          sudo apt-get install -y --reinstall "$GITHUB_WORKSPACE"/dist/*.deb
+          [ "$(skydive --version)" = "$want" ]
+          sudo apt-get purge -y skydive-ubuntu
+          [ ! -e /opt/skydive-ubuntu ] && ! command -v skydive
+
+  secrets:
+    name: leaked keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Look for keys in every commit
+        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.24.3 git --redact -v /repo
+
+  dependencies:
+    name: vulnerable packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install pip-audit
+          python -m venv "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/app/bin/pip" install ".[gui]"
+          "$RUNNER_TEMP/app/bin/pip" freeze --exclude skydive-ubuntu | grep -v '^skydive' > req.txt
+          pip-audit -r req.txt --no-deps --disable-pip
+
+  codeql:
+    name: code security (CodeQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: python, javascript-typescript, actions
+      - uses: github/codeql-action/analyze@v4

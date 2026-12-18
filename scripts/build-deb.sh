@@ -36,7 +36,7 @@ cat > "$STAGE/usr/local/bin/skydive" <<'EOF'
 set -euo pipefail
 VENV="/opt/skydive-ubuntu/.venv"
 if [[ ! -x "$VENV/bin/skydive" ]]; then
-  echo "Skydive environment not initialized. Run: sudo /opt/skydive-ubuntu/scripts/install.sh" >&2
+  echo "Skydive environment not initialized. Run: sudo dpkg-reconfigure skydive-ubuntu" >&2
   exit 1
 fi
 exec "$VENV/bin/skydive" "$@"
@@ -86,15 +86,23 @@ cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 APP="/opt/skydive-ubuntu"
-if [[ ! -x "$APP/.venv/bin/skydive" ]]; then
-  echo "Creating Skydive Ubuntu Python environment in $APP/.venv ..."
-  python3 -m venv "$APP/.venv"
-  "$APP/.venv/bin/pip" install --quiet --upgrade pip
-  "$APP/.venv/bin/pip" install --quiet "$APP[gui]"
-fi
+echo "Setting up the Skydive Ubuntu Python environment in $APP/.venv (downloads packages, may take a few minutes) ..."
+[[ -x "$APP/.venv/bin/python" ]] || python3 -m venv "$APP/.venv"
+"$APP/.venv/bin/pip" install --quiet --upgrade pip
+"$APP/.venv/bin/pip" install --quiet "$APP[gui]"
+# An upgrade must replace the code of the version that was installed before
+"$APP/.venv/bin/pip" install --quiet --force-reinstall --no-deps "$APP"
 echo "Skydive Ubuntu installed. Run 'skydive doctor' or 'skydive gui' as your normal user."
 EOF
-chmod 0755 "$STAGE/DEBIAN/postinst"
+cat > "$STAGE/DEBIAN/postrm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# The Python environment was made by postinst, so dpkg does not know about it
+case "${1:-}" in
+  remove|purge) rm -rf /opt/skydive-ubuntu ;;
+esac
+EOF
+chmod 0755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/postrm"
 
 mkdir -p dist
 OUT="dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"
