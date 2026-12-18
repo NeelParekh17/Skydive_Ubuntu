@@ -10,7 +10,8 @@ Supported commands:
     press KEY[+KEY]                       hold KEY | release KEY
     hold mouse [left|right|middle]        release mouse
     wait MS                               inspect X Y W H
-    copy X Y W H                          open "App | Folder | URL | mailto:..."
+    copy X Y W H                          open "App | Folder | URL | mailto:..." | open W2
+    close W2 | close "window name"
     press #N | click #N                   type #N "text"
     focus #N                              say "short spoken reply"
     answer "detailed written answer"      note "memory"
@@ -38,11 +39,11 @@ COORDINATE_SPACES = (PIXELS, NORM1000)
 GRID = 1000
 
 DRAW_VERBS = frozenset({"box", "highlight", "circle", "arrow", "step", "label", "answer", "clear"})
-ELEMENT_VERBS = frozenset({"el_press", "el_type", "el_focus"})
+ELEMENT_VERBS = frozenset({"el_press", "el_type", "el_focus", "el_right_click", "el_double", "el_select"})
 SHOW_VERBS = frozenset({"point_at", "el_point"}) | DRAW_VERBS
 GUIDE_VERBS = frozenset({"say", "done", "note", "task", "wait", "inspect"}) | SHOW_VERBS
 MUTATING = (
-    frozenset({"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"})
+    frozenset({"click", "double", "drag", "type", "press", "hold", "scroll", "open", "close", "copy", "run", "upload"})
     | ELEMENT_VERBS
 )
 POINTER_VERBS = frozenset({"move", "click", "double", "drag", "scroll", "inspect"})
@@ -69,8 +70,12 @@ VERBS = (
             "note",
             "point",
             "focus",
+            "select",
             "open",
+            "close",
             "copy",
+            "run",
+            "upload",
         }
     )
     | DRAW_VERBS
@@ -97,6 +102,7 @@ VERB_ALIASES: dict[str, str] = {
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_OPEN_CHARS = 240
+MAX_RUN_CHARS = 1_000
 MAX_LABEL_CHARS = 160
 MAX_ANSWER_CHARS = 4_000
 MIN_COPY_PX = 8
@@ -314,12 +320,41 @@ def _parse_element_line(
             return bad("focus #N takes no options")
         return Command("el_focus", {"el": el_id, "element": el}, f"focus #{el_id}", index)
 
-    if verb in {"press", "click"}:
-        if verb_raw in {"rightclick", "right_click"} or tail:
-            return bad("press #N takes no options; use coordinates for right/multi click")
+    if verb == "double":
+        if tail:
+            return bad("double #N takes no options")
         if not el.enabled:
             return bad(f"element #{el_id} is disabled")
+        return Command("el_double", {"el": el_id, "element": el}, f"double #{el_id}", index)
+
+    if verb in {"press", "click"}:
+        if not el.enabled:
+            return bad(f"element #{el_id} is disabled")
+        if verb_raw in {"rightclick", "right_click"} or tail.lower() == "right":
+            return Command("el_right_click", {"el": el_id, "element": el}, f"click #{el_id} right", index)
+        if tail:
+            return bad("press #N takes no options (use 'click #N right' for right-click)")
         return Command("el_press", {"el": el_id, "element": el}, f"press #{el_id}", index)
+
+    if verb == "select":
+        if not el.enabled:
+            return bad(f"element #{el_id} is disabled")
+        if tail.startswith(":"):
+            tail = tail[1:].strip()
+        if not tail:
+            if el.display_name:
+                val = el.display_name
+                return Command("el_select", {"el": el_id, "element": el, "value": val}, f"select #{el_id} {quote(val)}", index)
+            return bad('select #N needs an option: select #N "Option"')
+        if len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]:
+            val = unquote(tail).strip()
+        else:
+            val = tail.strip()
+        if not val:
+            return bad('select #N needs an option: select #N "Option"')
+        if len(val) > MAX_LABEL_CHARS:
+            return bad(f"select value longer than {MAX_LABEL_CHARS} chars")
+        return Command("el_select", {"el": el_id, "element": el, "value": val}, f"select #{el_id} {quote(val)}", index)
 
     if verb == "type":
         if not el.enabled:
@@ -369,8 +404,8 @@ def parse_line(
             return x >= 0 and y >= 0
         return 0 <= x < width and 0 <= y < height
 
-    # Element references: focus #N, press #N, click #N, type #N "text", point #N "label"
-    if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
+    # Element references: focus #N, select #N "opt", press #N, click #N [right], double #N, type #N "text", point #N
+    if verb in {"focus", "select"} or (verb in {"press", "click", "double", "type", "point"} and rest.startswith("#")):
         return _parse_element_line(verb, verb_raw, verb_word, rest, raw, index, elements)
 
     if verb == "clear":
@@ -447,6 +482,32 @@ def parse_line(
         if not txt:
             return bad("label needs text")
         return Command("label", {"x": xy[0], "y": xy[1], "text": txt}, raw, index)
+
+    # run "shell command" | upload "folder" to "github repo"
+    if verb in {"run", "upload"}:
+        if verb_word[0].isupper():
+            return None  # prose
+        if verb == "upload":
+            m_up = re.fullmatch(r"(\"[^\"]+\"|'[^']+')\s+to\s+(\"[^\"]+\"|'[^']+')", rest)
+            if not m_up:
+                return bad('upload needs "folder" to "repository"')
+            return Command("upload", {"folder": unquote(m_up.group(1)), "repo": unquote(m_up.group(2))}, raw, index)
+        if not (len(rest) > 2 and rest[0] in "\"'" and rest[-1] == rest[0]):
+            return bad('run needs a quoted command: run "ls ~/Desktop"')
+        text = unquote(rest).strip()
+        if not text or len(text) > MAX_RUN_CHARS:
+            return bad(f"run needs a command of 1-{MAX_RUN_CHARS} chars")
+        return Command("run", {"text": text}, raw, index)
+
+    # close W2 | close "window name"
+    if verb == "close":
+        text = unquote(rest).strip()
+        quoted = rest[:1] in {'"', "'"}
+        if not quoted and not re.fullmatch(r"[Ww]\d{1,4}", text):
+            return None if verb_word[0].isupper() else bad('close needs a window: close W2 or close "window name"')
+        if not text or _unterminated_quote(rest) or len(text) > MAX_OPEN_CHARS:
+            return bad('close needs a window: close W2 or close "window name"')
+        return Command("close", {"text": text}, raw, index)
 
     # String verbs: type, say, done, note, open, answer
     if verb in {"type", "say", "done", "note", "open", "answer"}:

@@ -1,35 +1,427 @@
-"""Optional Ubuntu spoken replies (TTS): offline `spd-say` / `espeak-ng`, immediately interruptible."""
+"""Spoken replies (TTS), made on this computer.
+
+- `kokoro`: Kokoro-82M ONNX on the NVIDIA GPU (short lines take 0.04-0.17 s once warm), with 54 voices and
+  weighted blends. GPU only: if the GPU cannot be used, the line is not spoken and `on_error` says why.
+- `local`: the plain system voice (`spd-say` / `espeak-ng`); used only when chosen in Settings.
+"""
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import Config, data_dir
+
+DEFAULT_KOKORO_VOICE = "af_heart"
+
+# Curated warm female voices first (plus blend preset) shown in Settings
+KOKORO_VOICE_PRESETS: tuple[tuple[str, str], ...] = (
+    ("af_heart", "Heart — Warm & natural (US Female)"),
+    ("af_bella", "Bella — Soft & expressive (US Female)"),
+    ("af_nicole", "Nicole — Gentle & calm (US Female)"),
+    ("af_sarah", "Sarah — Clear & friendly (US Female)"),
+    ("af_sky", "Sky — Light & bright (US Female)"),
+    ("bf_emma", "Emma — Warm & articulate (UK Female)"),
+    ("bf_isabella", "Isabella — Smooth & calm (UK Female)"),
+    ("hf_alpha", "Alpha — Natural (Indian Female)"),
+    ("hf_beta", "Beta — Expressive (Indian Female)"),
+    ("af_heart:0.75+hf_alpha:0.25", "Warm Blend — Heart + Alpha"),
+)
+
+_KOKORO_RELEASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1"
+_KOKORO_MODEL_NAME = "kokoro-v1.0.onnx"
+_KOKORO_ALT_MODEL_NAME = "kokoro-v1.0.int8.onnx"
+_KOKORO_VOICES_NAME = "voices-v1.0.bin"
+_CPU_THREADS = 4
+
+_ENGINE_CACHE: dict[tuple[str, str], tuple[Any, str]] = {}
+_ENGINE_LOCK = threading.Lock()
+_DOWNLOAD_LOCK = threading.Lock()
+_ACTIVE_DEVICE = ""
+
+_DEVANAGARI = re.compile(r"[\u0900-\u097f]")
+_LANG_PREFIX = {
+    "a": "en-us",
+    "b": "en-gb",
+    "e": "es",
+    "f": "fr-fr",
+    "i": "it",
+    "p": "pt-br",
+}
+
+
+def kokoro_dir() -> Path:
+    return data_dir() / "kokoro"
+
+
+def _find_audio_player(rate: int) -> list[str] | None:
+    if shutil.which("paplay"):
+        return [
+            "paplay",
+            "--raw",
+            "--format=s16le",
+            f"--rate={rate}",
+            "--channels=1",
+            "--client-name=Skydive Ubuntu",
+            "--stream-name=Skydive Voice",
+        ]
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw", "-"]
+    return None
+
+
+def kokoro_models_ready(directory: Path | None = None) -> bool:
+    base = directory or kokoro_dir()
+    voices = base / _KOKORO_VOICES_NAME
+    model = base / _KOKORO_MODEL_NAME
+    alt = base / _KOKORO_ALT_MODEL_NAME
+    return voices.is_file() and (model.is_file() or alt.is_file())
+
+
+def kokoro_available(directory: Path | None = None) -> bool:
+    """True when `kokoro_onnx` is importable and an Ubuntu PCM audio player exists."""
+    try:
+        import kokoro_onnx  # noqa: F401
+    except ImportError:
+        return False
+    return _find_audio_player(24000) is not None
+
+
+def _download_file(url: str, dest: Path) -> None:
+    import httpx
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.tmp")
+    try:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=120.0) as resp:
+            resp.raise_for_status()
+            with tmp.open("wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=131072):
+                    f.write(chunk)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def ensure_kokoro_models(directory: Path | None = None, *, download: bool = True) -> tuple[Path, Path]:
+    """Return `(model_path, voices_path)`, downloading v1.0 ONNX files on first use."""
+    base = directory or kokoro_dir()
+    voices = base / _KOKORO_VOICES_NAME
+    model = base / _KOKORO_MODEL_NAME
+    alt = base / _KOKORO_ALT_MODEL_NAME
+
+    if voices.is_file() and model.is_file():
+        return model, voices
+    if voices.is_file() and alt.is_file():
+        return alt, voices
+    if not download:
+        raise FileNotFoundError(f"Kokoro ONNX model files not found in {base}")
+
+    with _DOWNLOAD_LOCK:
+        if not voices.is_file():
+            _download_file(f"{_KOKORO_RELEASE}/{_KOKORO_VOICES_NAME}", voices)
+        if not model.is_file() and not alt.is_file():
+            _download_file(f"{_KOKORO_RELEASE}/{_KOKORO_MODEL_NAME}", model)
+    return (model if model.is_file() else alt), voices
+
+
+def parse_voice_spec(spec: str) -> list[tuple[str, float]]:
+    """Parse `'af_heart'` or `'af_heart:0.75+hf_alpha:0.25'` into normalized `(name, weight)` pairs."""
+    raw = (spec or DEFAULT_KOKORO_VOICE).strip()
+    if not raw:
+        return [(DEFAULT_KOKORO_VOICE, 1.0)]
+    parts: list[tuple[str, float]] = []
+    for chunk in raw.split("+"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" in chunk:
+            name, _, w_str = chunk.partition(":")
+            try:
+                weight = float(w_str.strip())
+            except ValueError:
+                weight = 1.0
+        else:
+            name, weight = chunk, 1.0
+        name = name.strip()
+        if name and weight > 0:
+            parts.append((name, weight))
+    if not parts:
+        return [(DEFAULT_KOKORO_VOICE, 1.0)]
+    total = sum(w for _, w in parts)
+    return [(n, w / total) for n, w in parts]
+
+
+def _pick_lang(parts: list[tuple[str, float]], text: str) -> str:
+    if _DEVANAGARI.search(text):
+        return "hi"
+    primary = max(parts, key=lambda item: item[1])[0].lower()
+    if primary.startswith(("hf_", "hm_")):
+        return "en-us"
+    return _LANG_PREFIX.get(primary[:1], "en-us")
+
+
+def kokoro_device() -> str:
+    """Return active Kokoro execution device ('cuda', or '' if not loaded)."""
+    return _ACTIVE_DEVICE
+
+
+def _get_kokoro_engine(directory: Path | None = None, *, download: bool = True):
+    global _ACTIVE_DEVICE
+    model_path, voices_path = ensure_kokoro_models(directory, download=download)
+    key = (str(model_path), str(voices_path))
+    with _ENGINE_LOCK:
+        cached = _ENGINE_CACHE.get(key)
+        if cached is not None:
+            _ACTIVE_DEVICE = cached[1]
+            return cached[0]
+        from .stt import _preload_nvidia_cuda_libs
+
+        _preload_nvidia_cuda_libs()
+        import onnxruntime as ort
+        from kokoro_onnx import Kokoro
+
+        if hasattr(ort, "set_default_logger_severity"):
+            ort.set_default_logger_severity(3)
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(_CPU_THREADS, os.cpu_count() or 1)
+        opts.log_severity_level = 3
+
+        # GPU only. A failure is not remembered, so a GPU that was busy is tried again next time.
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("no NVIDIA GPU support (onnxruntime-gpu) found")
+        cuda_opts = {"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}
+        sess = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            # onnxruntime always lists the CPU too: it handles the few small steps that have no GPU version
+            providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
+        )
+        if "CUDAExecutionProvider" not in sess.get_providers():
+            raise RuntimeError("the GPU could not be used")
+        engine = Kokoro.from_session(sess, str(voices_path))
+        engine.create("Hi.", voice=DEFAULT_KOKORO_VOICE, speed=1.0, lang="en-us")
+
+        _ACTIVE_DEVICE = "cuda"
+        _ENGINE_CACHE[key] = (engine, "cuda")
+        return engine
+
+
+def synthesize_kokoro_pcm(
+    text: str,
+    *,
+    voice: str = DEFAULT_KOKORO_VOICE,
+    speed: float = 1.0,
+    directory: Path | None = None,
+    download: bool = True,
+) -> tuple[bytes, int]:
+    """Synthesize `text` to mono 16-bit signed little-endian PCM bytes and sample rate."""
+    import numpy as np
+
+    engine = _get_kokoro_engine(directory, download=download)
+    parts = parse_voice_spec(voice)
+    available = set(getattr(engine.voices, "files", ()))
+
+    valid = [(n, w) for n, w in parts if not available or n in available]
+    if not valid:
+        fallback = DEFAULT_KOKORO_VOICE if (not available or DEFAULT_KOKORO_VOICE in available) else sorted(available)[0]
+        valid = [(fallback, 1.0)]
+    else:
+        total = sum(w for _, w in valid)
+        valid = [(n, w / total) for n, w in valid]
+
+    if len(valid) == 1:
+        style = engine.get_voice_style(valid[0][0])
+    else:
+        style = sum(w * engine.get_voice_style(n) for n, w in valid)
+
+    clamped_speed = max(0.5, min(2.0, float(speed or 1.0)))
+    lang = _pick_lang(valid, text)
+    samples, sample_rate = engine.create(text, voice=style, speed=clamped_speed, lang=lang)
+    pcm_i16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    return pcm_i16.tobytes(), int(sample_rate)
+
+
+def preload_tts(config: Config | None = None) -> None:
+    """Warm Kokoro ONNX on a background thread at app startup."""
+    cfg = config or Config.load()
+    backend = (cfg.tts_backend or "").strip().lower()
+    if backend != "kokoro":
+        return
+    if not kokoro_available() or not kokoro_models_ready():
+        return
+
+    def _warm() -> None:
+        try:
+            synthesize_kokoro_pcm("Ready.", voice=cfg.tts_voice, speed=cfg.tts_speed, download=False)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, name="skydive-tts-warmup", daemon=True).start()
 
 
 class LocalSpeaker:
-    """Non-blocking local Ubuntu speech synthesizer with instant stop on Esc or Push-to-Talk."""
+    """Non-blocking Ubuntu speech synthesizer with instant stop on Esc or Push-to-Talk."""
 
-    def __init__(self, enabled: bool = False):
+    def __init__(
+        self,
+        enabled: bool = False,
+        *,
+        backend: str = "kokoro",
+        voice: str = DEFAULT_KOKORO_VOICE,
+        speed: float = 1.0,
+        model_dir: Path | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ):
         self.enabled = enabled
+        self.backend = (backend or "kokoro").strip().lower()
+        self.voice = (voice or DEFAULT_KOKORO_VOICE).strip()
+        self.speed = float(speed or 1.0)
+        self.model_dir = model_dir
+        self.on_error = on_error
+        self._last_error = ""
         self._proc: subprocess.Popen[bytes] | None = None
+        self._synthesizing = False
+        self._used_spd_say = False
+        self._gen = 0
+        self._give_up_at = 0.0
         self._lock = threading.Lock()
 
-    def speak(self, text: str) -> None:
-        if not self.enabled or not text.strip():
+    def configure(
+        self,
+        *,
+        enabled: bool | None = None,
+        backend: str | None = None,
+        voice: str | None = None,
+        speed: float | None = None,
+    ) -> None:
+        if enabled is not None:
+            self.enabled = enabled
+        if backend is not None:
+            self.backend = (backend or "kokoro").strip().lower()
+        if voice is not None:
+            self.voice = (voice or DEFAULT_KOKORO_VOICE).strip()
+        if speed is not None:
+            self.speed = float(speed or 1.0)
+
+    @property
+    def speaking(self) -> bool:
+        with self._lock:
+            proc = self._proc
+            synth = self._synthesizing
+            deadline = self._give_up_at
+        if not synth and (proc is None or proc.poll() is not None):
+            return False
+        if time.monotonic() > deadline:  # speech service hangs: the microphone must not stay muted
+            self.stop()
+            return False
+        return True
+
+    def speak(self, text: str, *, force: bool = False) -> None:
+        if not text.strip():
+            return
+        if not force and (not self.enabled or self.backend == "off"):
             return
         self.stop()
         clean = " ".join(text.split())[:400]
+        if self.backend == "local":
+            self._speak_system(clean)
+        elif kokoro_available(self.model_dir):
+            self._speak_kokoro(clean)
+        else:
+            self._report("the voice package (kokoro-onnx) or an audio player (paplay) is missing")
+
+    def _report(self, reason: str) -> None:
+        """Say once on screen why nothing is heard, not again for every line."""
+        if reason != self._last_error and self.on_error:
+            self.on_error(f"Voice is silent: {reason}")
+        self._last_error = reason
+
+    def _speak_kokoro(self, clean: str) -> None:
+        voice = self.voice
+        speed = self.speed
+        model_dir = self.model_dir
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._synthesizing = True
+            self._give_up_at = time.monotonic() + 25.0
+
+        def _worker() -> None:
+            try:
+                pcm, rate = synthesize_kokoro_pcm(clean, voice=voice, speed=speed, directory=model_dir)
+            except Exception as exc:
+                with self._lock:
+                    if self._gen != gen:
+                        return
+                    self._synthesizing = False
+                self._report(str(exc)[:200] or type(exc).__name__)
+                return
+            self._last_error = ""
+
+            cmd = _find_audio_player(rate)
+            if not cmd or not pcm:
+                with self._lock:
+                    if self._gen == gen:
+                        self._synthesizing = False
+                return
+
+            duration_s = len(pcm) / max(1, rate * 2)
+            with self._lock:
+                if self._gen != gen:
+                    return
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    self._synthesizing = False
+                    return
+                self._proc = proc
+                self._used_spd_say = False
+                self._synthesizing = False
+                self._give_up_at = time.monotonic() + 5.0 + duration_s
+
+            try:
+                assert proc.stdin is not None
+                for off in range(0, len(pcm), 32768):
+                    with self._lock:
+                        if self._gen != gen:
+                            break
+                    proc.stdin.write(pcm[off : off + 32768])
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+
+        threading.Thread(target=_worker, name="skydive-kokoro-tts", daemon=True).start()
+
+    def _speak_system(self, clean: str) -> None:
         cmd: list[str] | None = None
+        used_spd = False
         if shutil.which("spd-say"):
-            cmd = ["spd-say", "--wait", clean]
+            cmd = ["spd-say", "--wait", "--", clean]
+            used_spd = True
         elif shutil.which("espeak-ng"):
-            cmd = ["espeak-ng", clean]
+            cmd = ["espeak-ng", "--", clean]
         elif shutil.which("espeak"):
-            cmd = ["espeak", clean]
+            cmd = ["espeak", "--", clean]
         if not cmd:
             return
         with self._lock:
+            self._gen += 1
+            self._used_spd_say = used_spd
+            self._give_up_at = time.monotonic() + 6.0 + len(clean) / 8
             try:
                 self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
@@ -37,14 +429,18 @@ class LocalSpeaker:
 
     def stop(self) -> None:
         with self._lock:
+            self._gen += 1
+            self._synthesizing = False
             proc = self._proc
             self._proc = None
-        if proc and proc.poll() is None:
+            cancel_spd = self._used_spd_say
+            self._used_spd_say = False
+        if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except Exception:
                 pass
-        if shutil.which("spd-say"):
+        if cancel_spd and shutil.which("spd-say"):
             try:
                 subprocess.run(["spd-say", "--cancel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
             except Exception:

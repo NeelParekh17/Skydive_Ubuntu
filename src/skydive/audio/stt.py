@@ -110,8 +110,8 @@ def _pcm_to_float32_16k(pcm: bytes, rate: int):
 
 # Names Whisper otherwise mishears ("integrity" for Antigravity, "fireworks" for Firefox)
 VOCABULARY = (
-    "Skydive", "Antigravity", "Firefox", "Chrome", "GitHub", "YouTube", "LinkedIn", "Gmail", "WhatsApp",
-    "VS Code", "Claude", "ChatGPT", "Gemini", "Ubuntu", "Terminal", "repository", "tab",
+    "Hey Skydive", "Antigravity", "Firefox", "Chrome", "GitHub", "YouTube", "LinkedIn", "Gmail", "WhatsApp",
+    "VS Code", "Claude", "ChatGPT", "Gemini", "Ubuntu", "Terminal", "repository", "tab", "backspace",
 )  # fmt: skip
 # Quieter than this is an empty recording; Whisper invents words for silence
 MIN_SPEECH_RMS = 0.002

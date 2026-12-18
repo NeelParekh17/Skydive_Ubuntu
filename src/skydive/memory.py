@@ -108,6 +108,13 @@ class MemoryStore:
             return f"Forgot {removed} saved item(s)." if removed else f"I had nothing saved about {m['what'].strip()}."
         return None
 
+    def recent_entries(self, now: float | None = None) -> list[dict]:
+        """Return recent task entries within the active memory window."""
+        t = time.time() if now is None else now
+        with self._lock:
+            recent = list(self._load()["recent"])
+        return [r for r in recent if t - float(r.get("ts") or 0) <= RECENT_WINDOW_S]
+
     def context_lines(self, now: float | None = None) -> list[str]:
         """Memory formatted for a model prompt."""
         t = time.time() if now is None else now

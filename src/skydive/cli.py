@@ -13,7 +13,7 @@ from . import APP_NAME, __version__
 from .audio.recorder import MicRecorder
 from .audio.stt import get_stt, read_wav_file
 from .brain.loop import BrainAgent, RunCallbacks
-from .config import MODEL_PRESETS, Config, runs_dir, split_spec
+from .config import MODEL_PRESETS, Config, data_dir, runs_dir, split_spec
 from .consent import format_disclosure, record_consent, unaccepted_services
 from .notes import AppNotesStore
 from .providers import VENDORS, discover_ollama_models, get_provider
@@ -22,6 +22,7 @@ from .server.ws import BrainWebSocketServer
 from .telemetry import format_replay_table, load_run
 from .types import Message, Mode
 from .ubuntu.env import collect_diagnostics
+from .workflows import WorkflowStore
 
 _ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <circle cx="64" cy="64" r="56" fill="#14171F" stroke="#FF7A2F" stroke-width="10"/>
@@ -120,7 +121,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("No task text provided. Pass --text \"...\", --voice, or --voice-file audio.wav", file=sys.stderr)
         return 2
 
-    if mode == Mode.DRIVE and not args.yes and not args.fake and sys.stdin.isatty():
+    if mode == Mode.DRIVE and cfg.confirmations and not args.yes and not args.fake and sys.stdin.isatty():
         confirm_drive = input(f"Drive mode will control your Ubuntu mouse & keyboard for {text!r}. Continue? [y/N] ")
         if confirm_drive.strip().lower() not in ("y", "yes"):
             print("Cancelled (use --dry-run to preview safely).")
@@ -207,7 +208,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  [{mark(d.xrecord_ok)}] Global Keys: XRecord={d.xrecord_ok} (Ctrl+Space push-to-talk & Esc x2)")
     print(f"  [{mark(d.atspi_ok)}] AT-SPI2:     available={d.atspi_ok} ({d.atspi_apps} desktop apps)")
     print(f"  [{mark(bool(d.mic_sources))}] Microphone:  {len(d.mic_sources)} input source(s) (parecord={d.tools.get('parecord')})")
-    print(f"  [{mark(d.tools.get('spd-say', False) or d.tools.get('espeak-ng', False))}] Local TTS:   spd-say={d.tools.get('spd-say')}, espeak-ng={d.tools.get('espeak-ng')}")
+    print(
+        f"  [{mark(d.kokoro_ok or d.tools.get('spd-say', False) or d.tools.get('espeak-ng', False))}] Local TTS:   "
+        f"kokoro-onnx={d.kokoro_ok}, spd-say={d.tools.get('spd-say')}, espeak-ng={d.tools.get('espeak-ng')}"
+    )
     print(f"  [{mark(d.keyring_ok)}] Keyring:     GNOME SecretService={d.keyring_ok}")
     print(f"  [{mark(bool(d.qt_backend))}] Desktop GUI: {d.qt_backend or 'not installed'} (GNOME tray ext={d.tray_extension_ok})")
 
@@ -215,6 +219,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  Configured planner: {cfg.provider}")
     print(f"  Configured decider: {cfg.decider}")
     print(f"  Configured STT:     {cfg.stt}")
+    print(f"  Configured TTS:     {cfg.tts_backend} (voice={cfg.tts_voice}, speed={cfg.tts_speed:.2f}x, enabled={cfg.speak_replies})")
     keys = list_available_keys()
     if keys:
         for k, src in sorted(keys.items()):
@@ -293,6 +298,42 @@ def _cmd_notes(args: argparse.Namespace) -> int:
     if action == "clear":
         store.clear()
         print("Cleared all per-app notes.")
+        return 0
+    return 0
+
+
+def _cmd_workflows(args: argparse.Namespace) -> int:
+    store = WorkflowStore(data_dir() / "workflows.json")
+    action = args.wf_action or "list"
+    if action == "list":
+        items = store.list_all()
+        if not items:
+            print("No saved workflows yet. Complete a task and say 'save this workflow as <name>'.")
+            return 0
+        for wf in items:
+            ask = f" | asks only: {', '.join(wf.ask_if_missing)}" if wf.ask_if_missing else ""
+            print(f"- {wf.name} ({len(wf.steps)} steps{ask})")
+        return 0
+    if action == "show":
+        if not args.name:
+            print("Usage: skydive workflows show <name>", file=sys.stderr)
+            return 2
+        wf = store.get(args.name)
+        if wf is None:
+            print(f"No workflow matches '{args.name}'.", file=sys.stderr)
+            return 1
+        print("\n".join(wf.format_lines()))
+        return 0
+    if action == "remove":
+        if not args.name:
+            print("Usage: skydive workflows remove <name>", file=sys.stderr)
+            return 2
+        ok = store.remove(args.name)
+        print(f"Removed workflow '{args.name}'." if ok else f"No workflow matches '{args.name}'.")
+        return 0
+    if action == "clear":
+        store.clear()
+        print("Cleared all saved workflows.")
         return 0
     return 0
 
@@ -436,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--live", action="store_true", help="Shortcut for --mode drive")
     p_run.add_argument("--dry-run", action="store_true", help="Preview only; inject nothing (default)")
     p_run.add_argument("--yes", action="store_true", help="Accept disclosure / drive prompt non-interactively")
-    p_run.add_argument("--no-confirm", action="store_true", help="Disable non-close confirmations")
+    p_run.add_argument("--no-confirm", action="store_true", help="Only ask before dangerous commands such as sudo (the default unless confirmations = true)")
     p_run.add_argument("--fake", action="store_true", help="Simulate screen capture & input")
     p_run.set_defaults(func=_cmd_run)
 
@@ -470,6 +511,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_not.add_argument("app", nargs="?")
     p_not.add_argument("note", nargs="?")
     p_not.set_defaults(func=_cmd_notes)
+
+    # workflows
+    p_wf = sub.add_parser("workflows", help="Manage saved reusable multi-step workflows")
+    p_wf.add_argument("wf_action", nargs="?", choices=["list", "show", "remove", "clear"], default="list")
+    p_wf.add_argument("name", nargs="?")
+    p_wf.set_defaults(func=_cmd_workflows)
 
     # replay
     p_rep = sub.add_parser("replay", help="Print six-clock latency table from a JSONL telemetry run")

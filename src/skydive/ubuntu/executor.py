@@ -18,14 +18,30 @@ import subprocess
 import time
 from typing import Callable
 
-from ..commands import GUIDE_VERBS, MUTATING, NOTCH_UNIT, Command
+from ..commands import GUIDE_VERBS, NOTCH_UNIT, Command
 from ..instant import is_browser
+from ..safety.user_mouse import UserMouse
 from ..types import ElementTable, ExecResult, Frame, Mode, OverlayShape
 from .agent_desktop import AgentDesktopBridge
-from .apps import RunningWindow, focus_window_x11, is_skydive_window, list_running_windows, open_target, work_window
+from .apps import (
+    RunningWindow,
+    focus_window_x11,
+    is_skydive_window,
+    list_override_popups,
+    list_running_windows,
+    open_target,
+    work_window,
+)
 from .atspi import AtspiBridge
 from .capture import ScreenCapturer
+from .github import UploadError, execute_upload, plan_upload
 from .keys import combo_to_xdotool, to_x11_keysym_name
+from .shell import ASKPASS_TITLE, is_terminal, needs_admin, run_shell
+from .windows import close_window, describe_window, find_one, is_app
+
+# Real mouse or keyboard input in Drive mode: waits while the user is using the mouse
+INPUT_VERBS = frozenset({"move", "click", "double", "drag", "scroll", "type", "press", "hold"})
+LOOK_AGAIN = "the user clicked or scrolled meanwhile, so the screen may have changed: look at it again, then continue"
 
 BUTTON_MAP = {"left": 1, "middle": 2, "right": 3}
 
@@ -167,15 +183,35 @@ class UbuntuExecutor:
         self.held_buttons: set[str] = set()
         self.last_synthetic_ts: float = 0.0
         self.last_synthetic_escape_ts: float = 0.0
+        self.last_synthetic_pointer_ts: float = 0.0
+        self.user_mouse = UserMouse()
+        self.on_wait_for_mouse: Callable[[bool], None] | None = None
+        self.waited_for_mouse_s = 0.0
+        self.admin_running = False  # the user may be typing the password, which is not taking over
         self.should_stop: Callable[[], bool] = lambda: False
         # Window the model looked at; the first input of a turn must land there (see pin_window)
         self._pinned_xid = 0
-        self._acting = False
-        self._acted_ts = 0.0
         self.last_scroll: tuple[float, int, int] | None = None
 
-    def _mark_synthetic(self) -> None:
+    def _mark_synthetic(self, *, pointer: bool = False) -> None:
         self.last_synthetic_ts = time.monotonic()
+        if pointer:
+            self.last_synthetic_pointer_ts = self.last_synthetic_ts
+
+    def _wait_for_mouse(self) -> str:
+        """Block until the user has left the mouse alone for a moment. Returns why not to go on, or ""."""
+        if self.user_mouse.busy:
+            t0 = time.monotonic()
+            if self.on_wait_for_mouse:
+                self.on_wait_for_mouse(True)
+            while self.user_mouse.busy and not self.should_stop():
+                time.sleep(0.05)
+            self.waited_for_mouse_s += time.monotonic() - t0
+            if self.should_stop():
+                return "stopped"
+            if self.on_wait_for_mouse:
+                self.on_wait_for_mouse(False)
+        return LOOK_AGAIN if self.user_mouse.take_clicked() else ""
 
     def pointer_position(self) -> tuple[int, int]:
         if self._xtest and self._xtest.available:
@@ -202,7 +238,7 @@ class UbuntuExecutor:
             self.held_keys.clear()
             self.held_buttons.clear()
             return
-        self._mark_synthetic()
+        self._mark_synthetic(pointer=bool(self.held_buttons))
         for btn in list(self.held_buttons):
             try:
                 self._xtest.button_up(btn)
@@ -217,7 +253,10 @@ class UbuntuExecutor:
         self.held_keys.clear()
 
     def _copy_image_to_clipboard(self, frame: Frame, x: int, y: int, w: int, h: int) -> tuple[bool, str]:
-        crop = self.capturer.crop_region(frame, x, y, w, h)
+        src = frame if frame.jpeg else (self.capturer.capture(force=True) if self.capturer else None)
+        if src is None or not src.jpeg:
+            return False, "no screenshot available to copy"
+        crop = self.capturer.crop_region(src, x, y, w, h)
         if self.fake:
             return True, f"simulated clipboard copy ({crop.width}x{crop.height})"
         if shutil.which("xclip") and os.environ.get("DISPLAY"):
@@ -239,15 +278,21 @@ class UbuntuExecutor:
         return False, "install xclip (X11) or wl-copy (Wayland) for image copy"
 
     def screen_size(self) -> tuple[int, int]:
-        if self._xtest and self._xtest.available and self._xtest._display is not None:
-            scr = self._xtest._display.screen()
+        disp = getattr(self._xtest, "_display", None)
+        if self._xtest and self._xtest.available and disp is not None:
+            scr = disp.screen()
             return int(scr.width_in_pixels), int(scr.height_in_pixels)
         return (1280, 720)
 
-    @property
-    def acting(self) -> bool:
-        """True while real input is being sent (or was, a moment ago)."""
-        return self._acting or time.monotonic() - self._acted_ts < 0.4
+    def _has_valid_bounds(self, el) -> bool:
+        """True only when `el` carries real on-screen geometry (never blindly click (0, 0))."""
+        if el.width <= 0 or el.height <= 0:
+            return False
+        cx, cy = el.center
+        if cx <= 0 and cy <= 0:
+            return False
+        sw, sh = self.screen_size()
+        return 0 <= cx < sw and 0 <= cy < sh
 
     def pin_window(self, xid: int) -> None:
         self._pinned_xid = xid
@@ -259,14 +304,73 @@ class UbuntuExecutor:
         pinned, self._pinned_xid = self._pinned_xid, 0
         if pinned:
             wins = list_running_windows()
-            if not any(w.xid == pinned for w in wins):
+            pinned_win = next((w for w in wins if w.xid == pinned), None)
+            if pinned_win is None:
                 return False
-            return any(w.active and w.xid == pinned for w in wins) or focus_window_x11(pinned)
-        active = next((w for w in list_running_windows() if w.active), None)
+            if pinned_win.active:
+                return True
+            active = next((w for w in wins if w.active), None)
+            # If the same process opened a modal/child dialog that is now active, let input go there
+            if active is not None and not is_skydive_window(active) and pinned_win.pid and active.pid == pinned_win.pid:
+                return True
+            # An open override-redirect popup menu may hold grab while _NET_ACTIVE_WINDOW is unset
+            if active is None and list_override_popups():
+                return True
+            return focus_window_x11(pinned)
+        wins = list_running_windows()
+        active = next((w for w in wins if w.active), None)
         if active is not None and not is_skydive_window(active):
+            return True
+        if active is None and list_override_popups():
             return True
         win = work_window()
         return win is not None and focus_window_x11(win.xid)
+
+    @staticmethod
+    def _window_of(session: int, before: set[int]) -> str:
+        """The new window opened by the command whose shell is `session`, if any."""
+        for w in list_running_windows():
+            try:
+                if w.xid not in before and w.pid and os.getsid(w.pid) == session:
+                    focus_window_x11(w.xid)
+                    if w.title == ASKPASS_TITLE:
+                        before.add(w.xid)  # sudo's password window, not an app: keep waiting for the command
+                        continue
+                    return describe_window(w)
+            except OSError:
+                continue
+        return ""
+
+    async def _close(self, win: RunningWindow) -> tuple[bool, str]:
+        ok, msg = await asyncio.to_thread(close_window, win)
+        if ok and win.active:
+            # Whatever is in front now was not chosen by anyone: refuse input until it has been looked at
+            self._pinned_xid = win.xid
+        return ok, msg
+
+    async def _bring_new_window_forward(
+        self, known: dict[int, str], place: str, *, app: str = "", timeout_s: float = 4.0
+    ) -> bool:
+        """GNOME opens our windows behind the current one, with only an "is ready" popup: raise the new window.
+
+        `known` maps the windows from before to their titles, `place` is the folder or file that was opened.
+        """
+        name = os.path.basename(place.rstrip("/")).lower()
+        start = time.monotonic()
+        while time.monotonic() - start < timeout_s and not self.should_stop():
+            wins = [w for w in list_running_windows() if not is_skydive_window(w)]
+            new = next((w for w in wins if w.xid not in known), None)
+            if new is None and name:
+                # An app may reuse a window: its title changes to the new place, or it already showed it
+                for w in wins:
+                    shows_it = name in w.title.lower() and is_app(w, app or "Files")
+                    if shows_it and (not app or w.title != known.get(w.xid) or time.monotonic() - start > 3.0):
+                        new = w
+                        break
+            if new is not None:
+                return await asyncio.to_thread(focus_window_x11, new.xid)
+            await asyncio.sleep(0.1)
+        return False
 
     def _browser_window(self, browser: str) -> RunningWindow | None:
         if browser.strip():
@@ -323,6 +427,8 @@ class UbuntuExecutor:
             for i in range(0, len(text), 12):
                 if self.should_stop():
                     return False, "stopped while typing"
+                if i and (problem := self._wait_for_mouse()):
+                    return False, f"typing was interrupted partway: {problem}"
                 self._mark_synthetic()
                 res = subprocess.run(
                     ["xdotool", "type", "--delay", str(delay_ms), "--clearmodifiers", "--", text[i : i + 12]],
@@ -374,23 +480,6 @@ class UbuntuExecutor:
         frame: Frame,
         elements: ElementTable | None = None,
     ) -> ExecResult:
-        if cmd.verb not in MUTATING or mode not in (Mode.DRIVE, Mode.BACKGROUND):
-            return await self._execute(cmd, mode=mode, frame=frame, elements=elements)
-        self._acting = True
-        try:
-            return await self._execute(cmd, mode=mode, frame=frame, elements=elements)
-        finally:
-            self._acting = False
-            self._acted_ts = time.monotonic()
-
-    async def _execute(
-        self,
-        cmd: Command,
-        *,
-        mode: Mode,
-        frame: Frame,
-        elements: ElementTable | None = None,
-    ) -> ExecResult:
         t0 = time.perf_counter()
         v = cmd.verb
         a = cmd.args
@@ -432,10 +521,24 @@ class UbuntuExecutor:
             return ExecResult(True, summary="cleared overlay", duration_ms=(time.perf_counter() - t0) * 1000)
 
         if v == "inspect":
-            crop = self.capturer.crop_region(frame, a["x"], a["y"], a["w"], a["h"])
+            src = frame if frame.jpeg else (self.capturer.capture(force=True) if self.capturer else None)
+            if src is None or not src.jpeg:
+                return ExecResult(
+                    False,
+                    error="could not capture screen for inspect",
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+            if not frame.jpeg and (src.width != frame.width or src.height != frame.height):
+                rx = round(a["x"] * src.width / max(1, frame.width))
+                ry = round(a["y"] * src.height / max(1, frame.height))
+                rw = max(1, round(a["w"] * src.width / max(1, frame.width)))
+                rh = max(1, round(a["h"] * src.height / max(1, frame.height)))
+                crop = self.capturer.crop_region(src, rx, ry, rw, rh)
+            else:
+                crop = self.capturer.crop_region(src, a["x"], a["y"], a["w"], a["h"])
             return ExecResult(
                 True,
-                summary=f"zoomed {a['w']}x{a['h']} at ({a['x']},{a['y']})",
+                summary=f"zoomed {crop.width}x{crop.height} at ({a['x']},{a['y']})",
                 inspect_frame=crop,
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
@@ -507,20 +610,70 @@ class UbuntuExecutor:
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 
+        # ---- Background work: shell commands and GitHub uploads (no window needed) ----
+        if v in {"run", "upload"}:
+            if self.fake:
+                return ExecResult(True, summary=f"[fake] {cmd.raw}")
+            if v == "run":
+                before = {w.xid for w in list_running_windows()}
+                self.admin_running = needs_admin(a["text"])
+                started = time.monotonic()
+                try:
+                    ok, msg = await run_shell(
+                        a["text"], should_stop=self.should_stop, opened_window=lambda pid: self._window_of(pid, before)
+                    )
+                finally:
+                    if self.admin_running:
+                        # A long install or a slow password must not use up the task's time limit
+                        self.waited_for_mouse_s += time.monotonic() - started
+                    self.admin_running = False
+            else:
+                try:
+                    plan = a.get("_plan") or await asyncio.to_thread(plan_upload, a["folder"], a["repo"])
+                    ok, msg = True, await asyncio.to_thread(execute_upload, plan)
+                except (UploadError, OSError) as exc:
+                    ok, msg = False, f"upload failed: {exc}"
+            return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
+
+        # ---- Close one window (no focus or pointer needed) ----
+        if v == "close":
+            if self.fake:
+                return ExecResult(True, summary=f"[fake] {cmd.raw}")
+            win = a.get("_window") or await asyncio.to_thread(find_one, a["text"])
+            ok, msg = (False, win) if isinstance(win, str) else await self._close(win)
+            return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
+
         # ---- App / Link / Folder open ----
         if v == "open":
             browser = str(a.get("browser") or "")
             self._pinned_xid = 0  # opening something moves to another window on purpose
-            same = self._open_in_same_tab(a["text"], browser) if a.get("same_tab") and not self.fake else None
+            same = None
+            if a.get("same_tab") and not self.fake:
+                await asyncio.to_thread(self._wait_for_mouse)  # a click meanwhile is fine: this picks its own window
+                same = await asyncio.to_thread(self._open_in_same_tab, a["text"], browser)
             if same is not None:
                 ok, msg = same
             else:
+                live = mode == Mode.DRIVE and not self.fake and bool(os.environ.get("DISPLAY"))
+                known = {w.xid: w.title for w in list_running_windows()} if live else {}
                 ok, msg = open_target(
                     a["text"],
                     browser=browser,
                     dry_run=self.fake,
-                    focus_existing=(mode == Mode.DRIVE),
+                    focus_existing=mode == Mode.DRIVE,
                 )
+                if ok and live and msg.startswith(("launched", "opened folder")):
+                    if msg.startswith("opened folder "):
+                        shown = await self._bring_new_window_forward(known, msg.removeprefix("opened folder "))
+                    elif is_terminal(a["text"]):
+                        shown = await self._bring_new_window_forward(known, "")
+                    else:  # big apps take a while to start
+                        place = msg.partition("' in ")[2]
+                        shown = await self._bring_new_window_forward(known, place, app=a["text"], timeout_s=15.0)
+                    if not shown and is_terminal(a["text"]):
+                        ok, msg = False, "the terminal window did not appear"
+                    elif not shown and not msg.startswith("opened folder "):
+                        msg += ", but its window has not appeared yet"
                 # GNOME may leave an already running browser behind other windows
                 if ok and mode == Mode.DRIVE and not self.fake and a["text"].lower().startswith("http"):
                     if (win := self._browser_window(browser)) is not None:
@@ -532,44 +685,172 @@ class UbuntuExecutor:
             return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
 
         # ---- Accessibility element commands (#N): agent-desktop or native AT-SPI2 ----
-        if v in {"el_press", "el_type", "el_focus"}:
+        if v in {"el_press", "el_type", "el_focus", "el_right_click", "el_double", "el_select"}:
             el = cmd.element()
             assert el is not None
-            if el.width > 0 and el.height > 0:
+            if self._has_valid_bounds(el):
                 self._move_companion(*el.center, cmd.raw)
-            act_map = {"el_press": "press", "el_type": "type", "el_focus": "focus"}
-            if el.ref_id and self.agent_desktop.available:
-                ok, err, stale = self.agent_desktop.perform(el, act_map[v], text=str(a.get("text") or ""))
+
+            live_x11 = mode == Mode.DRIVE and not self.fake and bool(os.environ.get("DISPLAY"))
+            before_wins = {w.xid for w in list_running_windows()} if live_x11 else set()
+            before_popups = set(list_override_popups()) if live_x11 else set()
+            before_thumb = None
+            if live_x11 and v in {"el_press", "el_right_click", "el_select"} and self.capturer is not None:
+                try:
+                    before_thumb = self.capturer.thumbnail()
+                except Exception:
+                    before_thumb = None
+
+            act_map = {
+                "el_press": "press",
+                "el_type": "type",
+                "el_focus": "focus",
+                "el_right_click": "right_click",
+                "el_select": "select",
+            }
+            ok = False
+            err = ""
+            stale = False
+            uncertain = False
+            opened_menu = False
+            backend_lbl = "agent-desktop"
+
+            if v == "el_double":
+                err = "double-click requires Drive mode pointer coordinates"
+            elif el.ref_id and self.agent_desktop.available:
+                if hasattr(self.agent_desktop, "perform_detailed"):
+                    out = self.agent_desktop.perform_detailed(
+                        el,
+                        act_map[v],
+                        text=str(a.get("text") or ""),
+                        value=str(a.get("value") or ""),
+                    )
+                    ok, err, stale, uncertain, opened_menu = (
+                        out.ok,
+                        out.error,
+                        out.stale,
+                        out.uncertain,
+                        out.opened_menu,
+                    )
+                else:
+                    ok, err, stale = self.agent_desktop.perform(el, act_map[v], text=str(a.get("text") or ""))
                 backend_lbl = "agent-desktop"
-            else:
+            elif v in {"el_press", "el_type", "el_focus"}:
                 ok, err, stale = self.atspi.perform(el, act_map[v], text=str(a.get("text") or ""))
                 backend_lbl = "AT-SPI2"
+            else:
+                err = f"{v} requires agent-desktop or Drive mode coordinates"
+
             if ok:
+                popup_opened = live_x11 and bool(set(list_override_popups()) - before_popups)
                 return ExecResult(
                     True,
-                    summary=f"{backend_lbl} {act_map[v]} #{el.id} ({el.describe()})",
-                    events=[f"{backend_lbl} {act_map[v]} #{el.id}"],
+                    summary=f"{backend_lbl} {act_map.get(v, v)} #{el.id} ({el.describe()})",
+                    needs_vision=popup_opened and not opened_menu,
+                    events=[f"{backend_lbl} {act_map.get(v, v)} #{el.id}"],
                     duration_ms=(time.perf_counter() - t0) * 1000,
                 )
+
+            if uncertain:
+                # Never blindly fall back to an XTest click after delivery_uncertain / TIMEOUT:
+                # in Qt/GTK apps, AT-SPI DoAction blocks when it opens a modal QDialog::exec() or
+                # QMenu::exec() — clicking again immediately dismisses the newly opened popup menu.
+                new_win = live_x11 and bool({w.xid for w in list_running_windows()} - before_wins)
+                new_popup = live_x11 and bool(set(list_override_popups()) - before_popups)
+                new_surface = bool(
+                    el.app_name
+                    and self.agent_desktop.available
+                    and hasattr(self.agent_desktop, "list_surfaces")
+                    and any(
+                        s.get("type") in {"menu", "sheet"} for s in self.agent_desktop.list_surfaces(el.app_name)
+                    )
+                )
+                vis_changed = False
+                if before_thumb is not None and self.capturer is not None:
+                    try:
+                        vis_changed = self.capturer.changed(before_thumb, self.capturer.thumbnail())
+                    except Exception:
+                        vis_changed = False
+                if new_win or new_popup or new_surface or vis_changed:
+                    return ExecResult(
+                        True,
+                        summary=f"{backend_lbl} {act_map.get(v, v)} #{el.id} ({el.describe()}) opened popup/dialog",
+                        needs_vision=True,
+                        events=[f"{backend_lbl} {act_map.get(v, v)} #{el.id} (opened popup/dialog)"],
+                        duration_ms=(time.perf_counter() - t0) * 1000,
+                    )
+                return ExecResult(
+                    False,
+                    error=f"{err} (delivery uncertain; check the updated screen before retrying)",
+                    needs_vision=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+
             if mode == Mode.BACKGROUND or stale:
                 return ExecResult(
                     False,
                     error=err or "AT-SPI2 action failed",
                     stale_target=stale,
+                    needs_vision=not stale,
                     duration_ms=(time.perf_counter() - t0) * 1000,
                 )
-            # In Drive mode, fall back gracefully to pointer click + type on element center
+
+            # Drive mode fallback when semantic action was NOT delivered: use real bounds only (never (0, 0)!)
+            if not self._has_valid_bounds(el):
+                return ExecResult(
+                    False,
+                    error=f"{err or 'accessibility action failed'} (element #{el.id} has no valid screen coordinates)",
+                    needs_vision=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+            if not (self._xtest and self._xtest.available):
+                return ExecResult(
+                    False,
+                    error=err or "X11 XTest unavailable",
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+            if problem := await asyncio.to_thread(self._wait_for_mouse):
+                return ExecResult(False, error=problem, duration_ms=(time.perf_counter() - t0) * 1000)
+            if not self.focus_work_window():
+                return ExecResult(
+                    False,
+                    error="the app window is gone or could not be focused",
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
             cx, cy = el.center
-            if self._xtest and self._xtest.available:
-                self._mark_synthetic()
-                self._xtest.move(cx, cy)
-                self._xtest.button_down("left")
-                self._xtest.button_up("left")
-                if v == "el_type":
-                    ok_t, msg_t = self._type_text_drive(str(a.get("text") or ""))
-                    return ExecResult(ok_t, summary=msg_t, error="" if ok_t else msg_t)
-                return ExecResult(True, summary=f"clicked #{el.id} center ({cx},{cy})")
-            return ExecResult(False, error=err)
+            btn = "right" if v == "el_right_click" else "left"
+            cnt = 2 if v == "el_double" else 1
+            self._mark_synthetic(pointer=True)
+            self._xtest.move(cx, cy)
+            for i in range(cnt):
+                self._xtest.button_down(btn)
+                self._xtest.button_up(btn)
+                if i + 1 < cnt:
+                    await asyncio.sleep(0.05)
+            self._mark_synthetic(pointer=True)
+            if v == "el_type":
+                ok_t, msg_t = await asyncio.to_thread(self._type_text_drive, str(a.get("text") or ""))
+                return ExecResult(
+                    ok_t,
+                    summary=msg_t,
+                    error="" if ok_t else msg_t,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+            if v == "el_select":
+                return ExecResult(
+                    True,
+                    summary=f"clicked #{el.id} ({el.describe()}) at ({cx},{cy}) to open options",
+                    needs_vision=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+            popup_opened = live_x11 and bool(set(list_override_popups()) - before_popups)
+            act_word = "right-clicked" if btn == "right" else ("double-clicked" if cnt == 2 else "clicked")
+            return ExecResult(
+                True,
+                summary=f"{act_word} #{el.id} center ({cx},{cy})",
+                needs_vision=popup_opened or v == "el_right_click",
+                duration_ms=(time.perf_counter() - t0) * 1000,
+            )
 
         # ---- Background mode guard for raw coordinate clicks ----
         if mode == Mode.BACKGROUND:
@@ -604,11 +885,21 @@ class UbuntuExecutor:
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 
+        if v in INPUT_VERBS and (problem := await asyncio.to_thread(self._wait_for_mouse)):
+            return ExecResult(False, error=problem)
         if v != "release" and not self.focus_work_window():
             return ExecResult(False, error="the app window is gone or could not be focused")
 
         if v == "type":
             ok, msg = await asyncio.to_thread(self._type_and_check, a["text"])
+            return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
+
+        if v == "press" and set(a["keys"]) == {"alt", "f4"}:
+            # Same as close, so that it is aimed at one known window and checked
+            front = next((w for w in list_running_windows() if w.active), None)
+            if front is None or is_skydive_window(front):
+                return ExecResult(False, error="no window in front to close")
+            ok, msg = await self._close(front)
             return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
 
         if v == "press":
@@ -622,7 +913,7 @@ class UbuntuExecutor:
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 
-        self._mark_synthetic()
+        self._mark_synthetic(pointer=True)
         if v == "move":
             sx, sy = frame.to_screen_coords(a["x"], a["y"])
             self._move_companion(sx, sy, "")
@@ -638,6 +929,7 @@ class UbuntuExecutor:
             for _ in range(cnt):
                 self._xtest.button_down(btn)
                 self._xtest.button_up(btn)
+                self._mark_synthetic(pointer=True)
                 if cnt > 1:
                     await asyncio.sleep(0.05)
             return ExecResult(
@@ -653,6 +945,7 @@ class UbuntuExecutor:
             for _ in range(2):
                 self._xtest.button_down("left")
                 self._xtest.button_up("left")
+                self._mark_synthetic(pointer=True)
                 await asyncio.sleep(0.05)
             return ExecResult(True, summary=f"double-clicked ({sx},{sy})", duration_ms=(time.perf_counter() - t0) * 1000)
 
@@ -667,7 +960,7 @@ class UbuntuExecutor:
             for i in range(1, steps + 1):
                 ix = round(sx1 + (sx2 - sx1) * (i / steps))
                 iy = round(sy1 + (sy2 - sy1) * (i / steps))
-                self._mark_synthetic()
+                self._mark_synthetic(pointer=True)
                 self._xtest.move(ix, iy)
                 await asyncio.sleep(0.012)
             self._xtest.button_up("left")

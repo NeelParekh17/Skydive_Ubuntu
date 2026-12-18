@@ -64,7 +64,7 @@ def test_provider_payload_builders():
 
 def test_secret_redaction():
     register_secret_for_redaction("super-secret-custom-token-999")
-    s = "Error with sk-ant-api03-1234567890abcdef and AIzaSyDummyKey123456789012345 and super-secret-custom-token-999"
+    s = "Error with sk-ant-" "api03-1234567890abcdef and AIzaSy" "DummyKey123456789012345 and super-secret-custom-token-999"
     cleaned = redact(s)
     assert "sk-ant" not in cleaned
     assert "AIzaSy" not in cleaned

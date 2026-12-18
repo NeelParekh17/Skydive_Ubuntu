@@ -110,7 +110,8 @@ async def test_previous_request_reaches_next_one():
 def test_known_site_tasks_start_without_reading_screen():
     assert can_skip_screen("On GitHub create a new repository skydive Ubuntu")
     assert not can_skip_screen("star this repo on GitHub")
-    assert not can_skip_screen("create a new folder")
+    assert can_skip_screen("create a new folder on my desktop")
+    assert not can_skip_screen("delete the selected file")
 
 
 def test_click_label_and_scroll_notches_survive_grid_scaling():

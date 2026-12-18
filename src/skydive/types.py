@@ -98,9 +98,13 @@ class UIElement:
     height: int = 0
     enabled: bool = True
     focused: bool = False
+    selected: bool = False
+    checked: bool | None = None
+    expanded: bool | None = None
     is_password: bool = False
     dialog: str = ""
     ancestor: str = ""
+    surface: str = ""
     actions: list[str] = field(default_factory=list)
     app_name: str = ""
     pid: int = 0
@@ -150,6 +154,8 @@ class UIElement:
         name = self.display_name
         role = self.normalized_role or "element"
         if name:
+            if self.help_text.strip() and self.help_text.strip().lower() != name.lower() and len(name) <= 20:
+                return f'{role} "{name[:80]}" ({self.help_text.strip()[:50]})'
             return f'{role} "{name[:80]}"'
         if self.ancestor.strip():
             return f'{role} in "{self.ancestor.strip()[:80]}"'
@@ -160,20 +166,54 @@ class UIElement:
             return False
         return self.x <= sx <= self.x + self.width and self.y <= sy <= self.y + self.height
 
-    def to_prompt_line(self) -> str:
+    def to_prompt_line(self, *, show_ancestor: bool = False) -> str:
         parts = [f"#{self.id}", self.normalized_role]
-        name = self.display_name
-        if name:
-            parts.append(f'"{name[:60]}"')
+        title = self.title.strip()
+        label = self.label.strip()
+        help_t = self.help_text.strip()
+        val = "" if self.is_password else self.value_preview.strip()
+
+        if label and title and label.lower() != title.lower():
+            primary = label
+            if not val:
+                val = title
+        else:
+            primary = self.display_name
+
+        if primary:
+            parts.append(f'"{primary[:60]}"')
         elif self.ancestor:
             parts.append(f'(in "{self.ancestor[:40]}")')
+
+        if help_t and help_t.lower() != primary.lower() and help_t.lower() not in primary.lower():
+            parts.append(f"({help_t[:60]})")
+
+        if (
+            show_ancestor
+            and primary
+            and self.ancestor
+            and self.ancestor.lower() not in primary.lower()
+            and self.ancestor.lower() not in help_t.lower()
+        ):
+            parts.append(f'(in "{self.ancestor[:40]}")')
+
+        if val and val.lower() != primary.lower():
+            parts.append(f'val="{val[:50]}"')
         if self.is_password:
             parts.append("[password]")
         if not self.enabled:
             parts.append("[disabled]")
         if self.focused:
             parts.append("[focused]")
-        if self.dialog:
+        if self.selected:
+            parts.append("[selected]")
+        if self.checked is True:
+            parts.append("[checked]")
+        if self.expanded is True:
+            parts.append("[expanded]")
+        if self.surface == "menu":
+            parts.append("[in open menu]")
+        elif self.dialog:
             parts.append(f'(in open dialog "{self.dialog[:40]}")')
         if self.width > 0 and self.height > 0:
             cx, cy = self.center
@@ -188,15 +228,20 @@ class UIElement:
             "label": self.label,
             "placeholder": self.placeholder,
             "help": self.help_text,
+            "value": "" if self.is_password else self.value_preview,
             "x": self.x,
             "y": self.y,
             "width": self.width,
             "height": self.height,
             "enabled": self.enabled,
             "focused": self.focused,
+            "selected": self.selected,
+            "checked": self.checked,
+            "expanded": self.expanded,
             "is_password": self.is_password,
             "dialog": self.dialog,
             "ancestor": self.ancestor,
+            "surface": self.surface,
             "actions": self.actions,
             "app_name": self.app_name,
             "pid": self.pid,
@@ -211,6 +256,11 @@ class ElementTable:
     elements: dict[int, UIElement] = field(default_factory=dict)
     app_name: str = ""
     pid: int = 0
+    window_id: str = ""
+    window_title: str = ""
+    static_texts: list[str] = field(default_factory=list)
+    truncated: bool = False
+    has_open_menu: bool = False
     table_id: int = 0
     captured_at: float = field(default_factory=time.time)
 
@@ -231,15 +281,63 @@ class ElementTable:
         matches.sort(key=lambda e: e.width * e.height)
         return matches[0]
 
-    def format_for_prompt(self, max_items: int = 80) -> str:
-        if not self.elements:
+    def signature(self) -> tuple[Any, ...]:
+        """Lightweight structural & state fingerprint used to detect unchanged trees."""
+        items = tuple(
+            (
+                el.normalized_role,
+                el.title,
+                el.label,
+                el.help_text,
+                "" if el.is_password else el.value_preview,
+                el.enabled,
+                el.focused,
+                el.selected,
+                el.checked,
+                el.expanded,
+                el.surface,
+                el.dialog,
+            )
+            for el in self.elements.values()
+        )
+        return (
+            self.app_name,
+            self.window_id,
+            self.window_title,
+            self.has_open_menu,
+            tuple(self.static_texts[:25]),
+            items,
+        )
+
+    def format_for_prompt(self, max_items: int = 90) -> str:
+        if not self.elements and not self.static_texts:
             return ""
-        # Prioritize dialog elements first, then focused, then top-to-bottom order
+        # Flag duplicate (role, name) pairs so their ancestor context is displayed
+        counts: dict[tuple[str, str], int] = {}
+        for el in self.elements.values():
+            key = (el.normalized_role, el.display_name.lower())
+            counts[key] = counts.get(key, 0) + 1
+
+        # Prioritize open menu items, then dialog items, preserving natural tree grouping within each
         ordered = sorted(
             self.elements.values(),
-            key=lambda e: (0 if e.dialog else 1, 0 if e.focused else 1, e.y, e.x),
+            key=lambda e: (0 if e.surface == "menu" else (1 if e.dialog else 2), e.id),
         )[:max_items]
-        lines = [el.to_prompt_line() for el in ordered]
+        lines: list[str] = []
+        if self.static_texts:
+            shown: list[str] = []
+            total = 0
+            for txt in self.static_texts:
+                chunk = txt[:140]
+                if total + len(chunk) > 650:
+                    break
+                shown.append(chunk)
+                total += len(chunk) + 3
+            if shown:
+                lines.append("Visible text: " + " | ".join(shown))
+        for el in ordered:
+            dup = counts.get((el.normalized_role, el.display_name.lower()), 0) > 1
+            lines.append(el.to_prompt_line(show_ancestor=dup))
         return "\n".join(lines)
 
     def __len__(self) -> int:
@@ -258,6 +356,7 @@ class ExecResult:
     summary: str = ""
     error: str = ""
     stale_target: bool = False
+    needs_vision: bool = False
     events: list[str] = field(default_factory=list)
     duration_ms: float = 0.0
     inspect_frame: Frame | None = None

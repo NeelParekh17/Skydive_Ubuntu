@@ -61,6 +61,18 @@ _PAGE_SCROLL = re.compile(
     r"(?:page|screen)s?$",
     re.I,
 )
+_BARE_KEY = re.compile(r"(?:(?:press|hit)\s+)?(?:the\s+)?(enter|return|backspace|escape)(?:\s+(?:key|it))?", re.I)
+# In "type ...": says where to type or spells a symbol, so it is not all text to be typed
+_NOT_LITERAL = re.compile(
+    r"\bslash\b|\b(?:over|inside|here|there)$|"
+    r"\b(?:this|that|the)\s+(?:\w+\s+){0,2}(?:chat|terminal|box|field|window|page|tab|prompt)$",
+    re.I,
+)
+_PAGE_EDGE = re.compile(
+    r"^(?:(?:go|scroll|jump)\s+)(?:back\s+)?(?:up\s+|down\s+)?to\s+(?:the\s+)?(?:very\s+)?(top|bottom|end)"
+    r"(?:\s+of\s+(?:the|this)\s+page)?$",
+    re.I,
+)
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
@@ -332,7 +344,8 @@ def match_instant(
             return Intent("open", text=link)
         cleaned = (quoted or rest).rstrip(" .!").strip()
         cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I)
-        cleaned = re.sub(r"\s+(?:app|application|folder|directory)$", "", cleaned, flags=re.I)
+        # "folder" stays: it tells `open_target` what kind of thing is meant
+        cleaned = re.sub(r"\s+(?:app|application)$", "", cleaned, flags=re.I)
         if cleaned and len(cleaned) <= 64 and not _TASKY.search(cleaned):
             return Intent("open", text=cleaned)
         return None
@@ -370,6 +383,9 @@ def match_instant(
         pages = 0.5 if m_pg.group(2) else float(_NUM.get(m_pg.group(3).lower(), int(m_pg.group(3))))
         return Intent("scroll", pages=direction * min(10.0, pages))
 
+    if m_edge := _PAGE_EDGE.fullmatch(s):
+        return Intent("press", keys=("control", "home" if m_edge.group(1).lower() == "top" else "end"))
+
     if m_pk := _PAGE_KEY.fullmatch(s):
         direction = 1 if m_pk.group(1).lower() == "down" else -1
         return Intent("scroll", pages=float(direction))
@@ -400,6 +416,10 @@ def match_instant(
         }
         return Intent("press", keys=mapping[name])
 
+    # A key said on its own: "backspace", "hit enter"
+    if m_key := _BARE_KEY.fullmatch(s):
+        return Intent("press", keys=tuple(parse_combo(m_key.group(1).lower()) or ()))
+
     # Explicit press KEY[+KEY]
     if m_pr := re.fullmatch(r"press\s+(.+)", s, re.I):
         raw_combo = m_pr.group(1).strip()
@@ -427,6 +447,10 @@ def match_instant(
         if quoted is not None:
             return Intent("type", text=quoted) if quoted else None
         cleaned = rest.rstrip(".!")
+        if m_slash := re.fullmatch(r"(?:forward\s+)?slash\s+([\w-]+)", cleaned, re.I):
+            return Intent("type", text=f"/{m_slash.group(1).lower()}")
+        if _NOT_LITERAL.search(cleaned):
+            return None
         if cleaned and len(cleaned) <= 120 and not _TASKY.search(cleaned):
             return Intent("type", text=cleaned)
         return None

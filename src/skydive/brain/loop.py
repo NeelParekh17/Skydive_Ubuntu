@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
 
 from ..commands import MUTATING, Command, LineParser, Rejected, parse_line, quote
@@ -21,10 +21,14 @@ from ..safety.killswitch import KillSwitch
 from ..telemetry import ActionTiming, Telemetry
 from ..types import CompanionState, ElementTable, Frame, Message, Mode, TaskItem, TaskStep
 from ..ubuntu.agent_desktop import AgentDesktopBridge
-from ..ubuntu.apps import is_skydive_window, list_running_windows, resolve_desktop_app, work_window
+from ..ubuntu.apps import list_override_popups, resolve_desktop_app, work_window
 from ..ubuntu.atspi import AtspiBridge
 from ..ubuntu.capture import ScreenCapturer
 from ..ubuntu.executor import UbuntuExecutor
+from ..ubuntu.github import UploadError, plan_upload
+from ..ubuntu.shell import fix_command_case, is_terminal
+from ..ubuntu.windows import find_one, is_claude_session, is_window_id, list_for_model, short_title
+from ..workflows import WorkflowStore
 from .prompt import build_system_prompt, build_turn_context
 
 # Requests that can be answered with `open` alone, so reading the screen first (~3s for Firefox) is wasted
@@ -46,7 +50,14 @@ _ABOUT_SCREEN = re.compile(
 )
 
 
+# Work on files and repositories happens through run / upload, not through windows
+_FILE_TASK = re.compile(r"\b(?:folders?|files?|director(?:y|ies)|upload|push|commit|clone|git)\b", re.I)
+_POINTS_AT_SCREEN = re.compile(r"\b(?:screen|page|window|click|press|scroll|tab|here|selected|highlighted)\b", re.I)
+
+
 def can_skip_screen(task: str) -> bool:
+    if _FILE_TASK.search(task) and not _POINTS_AT_SCREEN.search(task):
+        return True
     text = re.sub(r"\b(?:same|new|current|this)\s+tab\b", "", task, flags=re.I)
     if _OPEN_ONLY.match(text) and not _NEEDS_SCREEN.search(text):
         return True
@@ -58,6 +69,12 @@ _OPEN_THEN = re.compile(r"^\W*(?:(?:hey|ok|okay|please)\W+)*(?:open|launch|start
 
 _WINDOW_BUTTONS = frozenset({"minimise", "minimize", "restore", "restore down", "maximise", "maximize", "close"})
 _STRUCTURE_ROLES = frozenset({"group", "webarea", "window", "separator", "toolbar", "scrollarea", "element", "panel"})
+
+
+_NO_SCREEN_VERBS = frozenset({"open", "close", "run", "upload"})
+_FORM_INPUT_ROLES = frozenset(
+    {"combobox", "textfield", "textarea", "searchfield", "entry", "incrementor", "spinbutton", "slider"}
+)
 
 
 def tree_is_useful(elements: ElementTable) -> bool:
@@ -72,8 +89,18 @@ def tree_is_useful(elements: ElementTable) -> bool:
     return len(named) >= 4
 
 
-def _open_app_names() -> list[str]:
-    return list(dict.fromkeys(w.app_name for w in list_running_windows() if not is_skydive_window(w)))
+def tree_needs_vision(elements: ElementTable) -> bool:
+    """True when the accessibility tree alone may miss context and a screenshot should accompany it."""
+    if len(elements) == 0 or elements.truncated:
+        return True
+    if not tree_is_useful(elements):
+        return True
+    unnamed_inputs = sum(
+        1
+        for e in elements.elements.values()
+        if e.normalized_role in _FORM_INPUT_ROLES and not e.display_name.strip()
+    )
+    return unnamed_inputs > 0
 
 
 def _work_app_name() -> str:
@@ -123,6 +150,7 @@ class BrainAgent:
         killswitch: KillSwitch | None = None,
         notes_store: AppNotesStore | None = None,
         memory: MemoryStore | None = None,
+        workflows: WorkflowStore | None = None,
         fake: bool = False,
     ):
         self.config = config
@@ -147,8 +175,13 @@ class BrainAgent:
         self.safety = SafetyGate(self.decider, confirmations=config.confirmations)
         self.notes_store = notes_store or AppNotesStore()
         self.memory = memory or MemoryStore(None if fake else data_dir() / "memory.json")
+        self.workflows = workflows or WorkflowStore(None if fake else data_dir() / "workflows.json")
         self.executor.should_stop = lambda: self.killswitch.stopped or self.killswitch.paused
         self._pixel_apps = {"antigravity ide", "antigravity-ide", "code"}  # apps whose accessibility tree turned out to be useless
+        # Running processes whose tree turned out useless or missing: by process, so that the same app
+        # restarted with accessibility on (see ubuntu.apps.launch_env) gets its tree read again
+        self._pixel_pids: set[int] = set()
+        self._last_cmd_needs_vision: bool = False
         self._task_seq = 0
         self.tasks: dict[int, TaskItem] = {}
 
@@ -202,6 +235,7 @@ class BrainAgent:
         transport_ms: float = 0.0,
         inference_ms: float = 0.0,
         needs_label: bool = False,
+        in_terminal: bool = False,
     ) -> tuple[bool, str, Frame | None]:
         """Validate with SafetyGate, prompt for confirmation if needed, then execute."""
         if self.killswitch.stopped:
@@ -216,6 +250,18 @@ class BrainAgent:
             target_el = elements.hit_test(sx, sy)
         focused_el = elements.focused_element() if elements else None
 
+        if cmd.verb in {"run", "upload"} and self.config.private_mode:
+            return False, f"DENIED: {cmd.verb} is off in Private mode", None
+
+        if not self.fake and (cmd.verb == "close" or (cmd.verb == "open" and is_window_id(cmd.args["text"]))):
+            # Settle which window it is now, so that questions, logs and memory name it and it can't change
+            win = await asyncio.to_thread(find_one, cmd.args["text"])
+            if isinstance(win, str):
+                self._emit_step(cb, task_item, TaskStep(command=cmd.describe(), status="error", detail=win))
+                return False, win, None
+            cmd.args["_window"] = win
+            cmd.source, cmd.raw = cmd.as_written, f"{cmd.verb} {quote(short_title(win.title) or win.app_name)}"
+
         verdict = await self.safety.evaluate(
             cmd,
             mode=mode,
@@ -224,7 +270,20 @@ class BrainAgent:
             focused_element=focused_el,
             frame=frame,
             needs_label=needs_label,
+            in_terminal=in_terminal,
         )
+
+        if cmd.verb == "upload" and verdict.decision == "confirm" and mode != Mode.DRY_RUN and not self.fake:
+            # Look first, so the question shows exactly what would go where
+            self._emit_state(cb, CompanionState.WORKING, "Checking folder and repository…")
+            try:
+                plan = await asyncio.to_thread(plan_upload, cmd.args["folder"], cmd.args["repo"])
+            except (UploadError, OSError) as exc:
+                msg = f"upload not possible: {exc}"
+                self._emit_step(cb, task_item, TaskStep(command=cmd.describe(), status="error", detail=msg))
+                return False, msg, None
+            cmd.args["_plan"] = plan
+            verdict.reason = plan.describe()
 
         if verdict.decision == "deny":
             step = TaskStep(command=cmd.describe(), status="denied", detail=verdict.reason)
@@ -267,7 +326,9 @@ class BrainAgent:
                     return False, f"CANCELLED by user ({verdict.reason})", None
 
         self._emit_state(cb, CompanionState.WORKING, cmd.describe())
+        self._last_cmd_needs_vision = False
         res = await self.executor.execute(cmd, mode=mode, frame=frame, elements=elements)
+        self._last_cmd_needs_vision = bool(res.needs_vision)
         status = "dry-run" if mode == Mode.DRY_RUN else ("done" if res.ok else "error")
         step = TaskStep(command=cmd.describe(), status=status, detail=res.summary or res.error)
         self._emit_step(cb, task_item, step)
@@ -370,7 +431,7 @@ class BrainAgent:
         """Why `done` cannot be trusted yet, or "" if it can."""
         if {"type", "el_type"} & set(verbs):
             return "text was typed but the result has not been seen"
-        if {"click", "double", "press", "drag", "el_press"} & set(verbs):
+        if {"click", "double", "press", "drag", "el_press", "el_right_click", "el_double", "el_select"} & set(verbs):
             await asyncio.sleep(0.4)
             if not self.capturer.changed(before, self.capturer.thumbnail()):
                 return "nothing visibly changed on screen"
@@ -400,7 +461,14 @@ class BrainAgent:
             pass  # private mode without a visible window, Wayland without a grabber, ...
 
     def _memory_reply(self, text: str, cb: RunCallbacks) -> RunResult | None:
-        reply = self.memory.handle_request(text)
+        reply = self.workflows.handle_request(text, recent_tasks=self.memory.recent_entries())
+        if reply is None:
+            reply = self.memory.handle_request(text)
+            if reply is not None and reply.startswith(("I remember:", "Nothing saved yet.")):
+                wfs = self.workflows.list_all()
+                if wfs:
+                    wf_block = "Saved workflows:\n" + "\n".join(f"- {w.name}" for w in wfs)
+                    reply = wf_block if reply == "Nothing saved yet." else f"{reply}\n\n{wf_block}"
         if reply is None:
             return None
         self._task_seq += 1
@@ -433,6 +501,11 @@ class BrainAgent:
             else ("" if self.fake else _work_app_name())
         )
 
+        self.executor.user_mouse.reset()
+        self.executor.waited_for_mouse_s = 0.0
+        self.executor.pin_window(0)  # the previous request's window says nothing about this one
+        shortcut_error = ""
+
         # ---- 1. Instant command fast path (< 5ms, zero LLM call, works offline!) ----
         if effective_mode != Mode.GUIDE:
             intent = match_instant(
@@ -440,6 +513,10 @@ class BrainAgent:
                 last_scroll=self.executor.last_scroll,
                 app_name=active_app,
             )
+            if intent is not None and intent.kind == "type" and not self.fake and not re.search(r"[\"“”]", task_text):
+                front = work_window()
+                if front is not None and is_terminal(front.app_name) and not is_claude_session(front):
+                    intent = replace(intent, text=fix_command_case(intent.text))
             if intent is not None:
                 t_obs0 = time.perf_counter()
                 # Commands like `open`, `press`, `type` need no screenshot at all -> sub-2ms execution!
@@ -467,20 +544,24 @@ class BrainAgent:
                         turn=1,
                         obs_ms=obs_ms,
                     )
-                    task_item.status = "done" if ok else "error"
-                    task_item.summary = msg
-                    task_item.finished_at = time.time()
-                    self._emit_state(cb, CompanionState.DONE if ok else CompanionState.ERROR, msg)
-                    return RunResult(
-                        ok=ok,
-                        summary=msg,
-                        task=task_item,
-                        turns=1,
-                        instant=True,
-                        error="" if ok else msg,
-                        telemetry_path=str(telemetry.path),
-                        steps_executed=[f"{line} -> {msg}"],
-                    )
+                    final = ok or self.killswitch.stopped or self.killswitch.paused
+                    if final or msg.startswith(("DENIED", "CANCELLED")):
+                        task_item.status = "done" if ok else "error"
+                        task_item.summary = msg
+                        task_item.finished_at = time.time()
+                        self._emit_state(cb, CompanionState.DONE if ok else CompanionState.ERROR, msg)
+                        return RunResult(
+                            ok=ok,
+                            summary=msg,
+                            task=task_item,
+                            turns=1,
+                            instant=True,
+                            error="" if ok else msg,
+                            telemetry_path=str(telemetry.path),
+                            steps_executed=[f"{line} -> {msg}"],
+                        )
+                    # The words did not fit as they are: let the model work out what was meant
+                    shortcut_error = f"{line} -> ERR: {msg}"
 
         # ---- 2. Streaming multi-turn vision planner loop ----
         coord_space = (
@@ -489,6 +570,8 @@ class BrainAgent:
             else getattr(self.provider, "coordinate_space", "pixels")
         )
         history: list[str] = []
+        if shortcut_error:
+            history.append(f"Taking the request literally failed, so work out what was meant: {shortcut_error}")
         notes: list[str] = []
         executed_all: list[str] = []
         extra_inspect_frame: Frame | None = None
@@ -498,6 +581,13 @@ class BrainAgent:
         pending_error = ""  # error from the latest turn that nothing has recovered from yet
         declined: list[str] = []
         memory_lines = self.memory.context_lines()
+        recent_entries = self.memory.recent_entries()
+        workflow_lines = self.workflows.context_lines(task_text, recent=recent_entries)
+        turn_limit = max(self.config.max_turns, 40) if workflow_lines else self.config.max_turns
+        force_vision = False
+        prev_tree_sig: tuple | None = None
+        prev_before_thumb = None
+        prev_mutated = False
 
         try:
             # "open X and ...": open X right away instead of spending a model turn on it
@@ -523,10 +613,10 @@ class BrainAgent:
                     if ok:
                         await asyncio.to_thread(self._wait_for_app, app.name, was_running)
 
-            for turn in range(1, self.config.max_turns + 1):
+            for turn in range(1, turn_limit + 1):
                 if self.killswitch.stopped:
                     break
-                if (time.monotonic() - t_start) > self.config.max_seconds:
+                if time.monotonic() - t_start - self.executor.waited_for_mouse_s > self.config.max_seconds:
                     done_summary = "Reached maximum time limit."
                     failed = True
                     break
@@ -550,6 +640,7 @@ class BrainAgent:
 
                 screen_read = True
                 drive_live = effective_mode == Mode.DRIVE and not self.fake
+                acts_live = effective_mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake
                 web = False  # front window is a browser: only pixels are useful
                 if turn == 1 and use_tree_only and not self.config.private_mode and can_skip_screen(task_text):
                     screen_read = False
@@ -560,19 +651,66 @@ class BrainAgent:
                     front = work_window()
                     self.executor.pin_window(front.xid if front else 0)
                     active_app = front.app_name if front else active_app
-                    web = is_browser(active_app) or active_app.lower() in self._pixel_apps
+                    web = (
+                        is_browser(active_app)
+                        or active_app.lower() in self._pixel_apps
+                        or bool(front and front.pid in self._pixel_pids)
+                    )
                 before = self.capturer.thumbnail() if drive_live and screen_read else None
                 if drive_live and not screen_read:
                     front = work_window()
-                front_title = front.title if drive_live and front else ""
+                front_title = front.title if drive_live and front else ""  # compared with later titles, so kept whole
+                # Only the tree of the window the model is told is in front may be shown with it. An app
+                # missing from the accessibility tree (OBS and other Qt apps started without it) must give
+                # a screenshot, never the tree of some other window behind it.
+                target_win = (front if drive_live else work_window()) if not (self.fake or target_app_filter) else None
+                target_pid = target_win.pid if target_win is not None else 0
 
                 # A browser's tree is slow (~3s) and holds only toolbar buttons without positions
                 if use_tree_only and screen_read and not web:
-                    elements = self.agent_desktop.snapshot(app_name=target_app_filter, max_elements=60)
-                    if drive_live and not tree_is_useful(elements):
-                        self._pixel_apps.add(active_app.lower())
+                    elements = self.agent_desktop.snapshot(
+                        app_name=target_app_filter,
+                        pid=target_pid,
+                        window_title=front_title,
+                        max_elements=90,
+                    )
+                    if target_pid and elements.pid != target_pid:
+                        elements = ElementTable()
+
+                    # If the previous mutating turn visibly changed the screen while the accessibility
+                    # tree stayed identical, an AT-SPI-invisible popup/menu/overlay/canvas updated -> see pixels!
+                    if (
+                        drive_live
+                        and prev_mutated
+                        and prev_before_thumb is not None
+                        and before is not None
+                        and prev_tree_sig is not None
+                        and len(elements) > 0
+                        and elements.signature() == prev_tree_sig
+                        and self.capturer.changed(prev_before_thumb, before)
+                    ):
+                        force_vision = True
+
+                    # Only permanently mark a process as pixel-only when it is absent from the
+                    # accessibility bus or exposes an unlabeled Electron-style box tree; small dialogs
+                    # (1-3 buttons) simply attach a screenshot for this turn while keeping their #N controls.
+                    if drive_live and len(elements) == 0:
+                        has_pid = getattr(self.agent_desktop, "has_pid", lambda _p: False)
+                        if target_pid and not has_pid(target_pid):
+                            self._pixel_pids.add(target_pid)
+                        web = True
+                    elif drive_live and len(elements) >= 10 and not tree_is_useful(elements):
+                        if target_pid:
+                            self._pixel_pids.add(target_pid)
+                        else:
+                            self._pixel_apps.add(active_app.lower())
                         web, elements = True, ElementTable()
-                    if len(elements) > 0:
+
+                    need_screenshot = force_vision or tree_needs_vision(elements)
+                    if drive_live and not need_screenshot and not elements.has_open_menu and list_override_popups():
+                        need_screenshot = True
+
+                    if len(elements) > 0 and not need_screenshot:
                         sw, sh = self.executor.screen_size()
                         frame = Frame(jpeg=b"", width=1280, height=720, screen_width=sw, screen_height=sh)
                         self._emit_log(
@@ -581,18 +719,31 @@ class BrainAgent:
                         )
 
                 if frame is None:
-                    # Vision lane (Guide mode, or automatic fallback when app has no accessible controls)
+                    # Vision lane (Guide mode, hybrid fallback, or when app has no accessible controls)
                     frame = self.capturer.capture(force=True)
                     assert frame is not None
                     if len(elements) == 0 and not web:
                         if self.agent_desktop.available and not self.fake and not use_tree_only:
-                            elements = self.agent_desktop.snapshot(app_name=target_app_filter, max_elements=60)
+                            elements = self.agent_desktop.snapshot(
+                                app_name=target_app_filter,
+                                pid=target_pid,
+                                window_title=front_title,
+                                max_elements=90,
+                            )
                         if len(elements) == 0:
-                            elements = self.atspi.snapshot(app_name=target_app_filter)
+                            elements = self.atspi.snapshot(app_name=target_app_filter, pid=target_pid)
+                        if target_pid and elements.pid and elements.pid != target_pid:
+                            elements = ElementTable()
+                    if len(elements) > 0 and use_tree_only:
+                        self._emit_log(
+                            cb,
+                            f"[hybrid] {elements.app_name}: {len(elements)} elements + screenshot",
+                        )
                     images = [frame]
                     if extra_inspect_frame is not None:
                         images.append(extra_inspect_frame)
                         extra_inspect_frame = None
+                    force_vision = False
 
                 obs_ms = (time.perf_counter() - t_obs0) * 1000.0
                 active_app = elements.app_name or active_app or ("" if self.fake else _work_app_name())
@@ -617,9 +768,10 @@ class BrainAgent:
                     notes=notes,
                     app_notes=app_notes,
                     memory=memory_lines,
+                    workflows=workflow_lines,
                     screen_read=screen_read,
-                    window_title=front_title,
-                    open_apps=_open_app_names() if drive_live else None,
+                    window_title=short_title(front_title),
+                    windows=list_for_model(all_titles=not self.config.private_mode) if acts_live else None,
                 )
 
                 messages = [Message("system", sys_prompt), Message("user", user_ctx)]
@@ -634,6 +786,9 @@ class BrainAgent:
                 turn_done = False
                 turn_saw_inspect = False
                 turn_acted = False
+                turn_needs_vision = False
+                turn_rejected = False
+                turn_repeated = False
                 turn_errors: list[str] = []
                 turn_verbs: list[str] = []
 
@@ -648,8 +803,11 @@ class BrainAgent:
                     cur_web: bool = web,
                     verbs: list[str] = turn_verbs,
                     cur_before=before,
+                    cur_drive: bool = drive_live,
+                    cur_terminal: bool = drive_live and screen_read and is_terminal(active_app),
                 ) -> None:
-                    nonlocal failed, done_summary, turn_done, turn_saw_inspect, turn_acted, extra_inspect_frame
+                    nonlocal failed, done_summary, turn_done, turn_saw_inspect, turn_acted, turn_needs_vision, turn_repeated, extra_inspect_frame
+                    unseen_terminal = False
                     while True:
                         cmd = await q.get()
                         if cmd is None:
@@ -665,6 +823,11 @@ class BrainAgent:
                                 turn_acted = True
                                 continue
                             claim = str(cmd.args.get("text") or "Done")
+                            if "run" in verbs and not claim.upper().startswith("FAILED"):
+                                # its output was not known yet when `done` was written
+                                history.append(f"Turn {cur_turn}: done not accepted yet: read the run output above first.")
+                                turn_acted = True
+                                continue
                             if cur_before is not None and not claim.upper().startswith("FAILED"):
                                 if reason := await self._unverified(verbs, cur_before):
                                     history.append(
@@ -681,7 +844,7 @@ class BrainAgent:
                             self._emit_step(cb, task_item, TaskStep(command=cmd.raw, status="done", detail=done_summary))
                             continue
 
-                        if not cur_screen_read and cmd.verb in MUTATING and cmd.verb != "open":
+                        if not cur_screen_read and cmd.verb in MUTATING and cmd.verb not in _NO_SCREEN_VERBS:
                             # Never click or type at a screen the model has not seen
                             history.append(f"Turn {cur_turn}: {cmd.as_written} skipped: screen was not read yet")
                             turn_acted = True
@@ -690,6 +853,10 @@ class BrainAgent:
                         if errors and effective_mode != Mode.GUIDE:
                             # The rest of the plan assumed the failed step had worked
                             history.append(f"Turn {cur_turn}: {cmd.as_written} skipped after the error above")
+                            continue
+                        if unseen_terminal and cmd.verb in {"type", "press"}:
+                            # It may be running something else, so the model has to look before typing
+                            history.append(f"Turn {cur_turn}: {cmd.as_written} skipped: look at the terminal first")
                             continue
                         verbs.append(cmd.verb)
 
@@ -707,8 +874,15 @@ class BrainAgent:
                             transport_ms=self.provider.timing.transport_ms,
                             inference_ms=self.provider.timing.inference_ms,
                             needs_label=cur_web,
+                            in_terminal=cur_terminal,
                         )
                         turn_acted = True
+                        if self._last_cmd_needs_vision:
+                            turn_needs_vision = True
+                        if cmd.verb == "open" and ok and cur_drive:
+                            in_front = is_terminal(_work_app_name())
+                            unseen_terminal = in_front and msg.startswith("switched to")
+                            cur_terminal = in_front
                         if not ok and effective_mode != Mode.GUIDE:
                             if msg.startswith(("DENIED", "CANCELLED")):
                                 declined.append(f"{cmd.describe()}: {msg}")
@@ -718,7 +892,11 @@ class BrainAgent:
                             ans_val = str(cmd.args.get("text") or "")
                             if ans_val:
                                 answer_texts.append(ans_val)
-                        executed_all.append(f"{cmd.raw} -> {msg}")
+                        executed_all.append(f"{cmd.raw} -> {msg[:300]}")
+                        repeats = sum(h.split(": ", 1)[-1].startswith(f"{cmd.as_written} -> ") for h in history)
+                        if repeats >= 2 and cmd.verb not in {"wait", "scroll", "press"}:
+                            turn_repeated = True
+                            history.append(f"You have now done `{cmd.as_written}` {repeats + 1} times. Try another way.")
                         history.append(f"Turn {cur_turn}: {cmd.as_written} -> {'OK' if ok else 'ERR'}: {msg}")
                         if inspect_f is not None:
                             extra_inspect_frame = inspect_f
@@ -738,11 +916,13 @@ class BrainAgent:
                                 if isinstance(parsed, Command):
                                     await cmd_queue.put(parsed)
                                 elif isinstance(parsed, Rejected):
+                                    turn_rejected = True
                                     history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
                         for parsed in parser.flush():
                             if isinstance(parsed, Command):
                                 await cmd_queue.put(parsed)
                             elif isinstance(parsed, Rejected):
+                                turn_rejected = True
                                 history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
                         break
                     except ProviderError as exc:
@@ -778,14 +958,38 @@ class BrainAgent:
                 # Give Ubuntu app a moment to repaint before capturing next turn's frame
                 if effective_mode == Mode.DRY_RUN or self.fake:
                     continue
-                if set(turn_verbs) & {"open", "click", "double", "press"} and (web or "open" in turn_verbs):
+                mutated = bool(set(turn_verbs) & MUTATING)
+                if set(turn_verbs) & {
+                    "open",
+                    "click",
+                    "double",
+                    "press",
+                    "el_press",
+                    "el_double",
+                    "el_right_click",
+                    "el_select",
+                } and (web or "open" in turn_verbs):
                     # Page loads: new title first (if any), then wait for the picture to stop changing
                     await asyncio.to_thread(self._wait_for_page, front_title, set(turn_verbs))
                 else:
                     await asyncio.sleep(0.35)
+
+                # Escalate next turn to hybrid Vision + Tree whenever anything went wrong, was uncertain,
+                # repeated, or produced no visible change on screen (self-healing for ALL apps).
+                no_visual_effect = False
+                if drive_live and mutated and before is not None and not set(turn_verbs) <= _NO_SCREEN_VERBS:
+                    try:
+                        no_visual_effect = not self.capturer.changed(before, self.capturer.thumbnail())
+                    except Exception:
+                        no_visual_effect = False
+                if turn_errors or turn_needs_vision or turn_rejected or turn_repeated or no_visual_effect:
+                    force_vision = True
+                prev_tree_sig = elements.signature() if len(elements) > 0 else None
+                prev_before_thumb = before
+                prev_mutated = mutated and not (set(turn_verbs) <= _NO_SCREEN_VERBS)
             else:
                 failed = True
-                done_summary = f"Stopped after {self.config.max_turns} steps without finishing."
+                done_summary = f"Stopped after {turn_limit} steps without finishing."
 
             if self.killswitch.stopped:
                 summary = self.killswitch.reason or "Stopped by user."
@@ -825,7 +1029,7 @@ class BrainAgent:
             )
 
         except Exception as exc:
-            err_msg = str(exc)
+            err_msg = f"{shortcut_error}. Then: {exc}" if shortcut_error else str(exc)
             task_item.status = "error"
             task_item.summary = err_msg
             task_item.finished_at = time.time()
@@ -881,6 +1085,8 @@ class BrainAgent:
         )
         if memory_lines := self.memory.context_lines():
             sys_msg = Message("system", sys_msg.content + "\n\n" + "\n".join(memory_lines))
+        if wf_lines := self.workflows.context_lines(prompt, recent=self.memory.recent_entries()):
+            sys_msg = Message("system", sys_msg.content + "\n\n" + "\n".join(wf_lines))
         msgs = [sys_msg]
         if history:
             msgs.extend(history[-16:])

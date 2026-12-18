@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+from dataclasses import replace
 from typing import Any
 
 import websockets
@@ -31,7 +32,8 @@ class BrainWebSocketServer:
         owner_token: str | None = None,
         fake: bool = False,
     ):
-        self.config = config
+        # Other programs connect here, so they must still get risky actions approved
+        self.config = config = replace(config, confirmations=True)
         self.owner_token = owner_token or os.environ.get("SKYDIVE_OWNER_TOKEN") or ""
         self.agent = BrainAgent(config, fake=fake)
 
@@ -120,6 +122,8 @@ class BrainWebSocketServer:
                     cmd, verdict, _loop: asyncio.AbstractEventLoop = ev_loop
                 ) -> bool:
                     nonlocal confirm_seq
+                    if verdict.dangerous:
+                        return False  # sudo, rm -rf, ...: a connected program must not approve these itself
                     confirm_seq += 1
                     cid = f"c-{confirm_seq}"
                     fut: asyncio.Future[bool] = _loop.create_future()

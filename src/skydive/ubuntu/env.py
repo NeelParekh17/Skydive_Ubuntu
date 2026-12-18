@@ -36,6 +36,7 @@ class UbuntuDiagnostics:
     atspi_apps: int = 0
     keyring_ok: bool = False
     tray_extension_ok: bool = False
+    kokoro_ok: bool = False
     mic_sources: list[str] = field(default_factory=list)
     qt_backend: str = ""
 
@@ -223,6 +224,8 @@ def collect_diagnostics() -> UbuntuDiagnostics:
         "wtype",
         "parecord",
         "arecord",
+        "paplay",
+        "aplay",
         "spd-say",
         "espeak-ng",
         "xdg-open",
@@ -236,4 +239,10 @@ def collect_diagnostics() -> UbuntuDiagnostics:
     diag.keyring_ok = keyring_available()
     diag.tray_extension_ok = check_gnome_tray_extension()
     diag.mic_sources = detect_mic_sources()
+    try:
+        from ..audio.tts import kokoro_available
+
+        diag.kokoro_ok = kokoro_available()
+    except Exception:
+        diag.kokoro_ok = False
     return diag

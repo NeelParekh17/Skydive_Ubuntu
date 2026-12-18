@@ -8,6 +8,7 @@ risk decision checks, mode switching, and emergency stop.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -23,7 +24,8 @@ from ..ubuntu.env import ensure_ubuntu_session_env
 def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> FastMCP:
     if not fake:
         ensure_ubuntu_session_env()
-    cfg = config or Config.load()
+    # Other programs drive this, so risky actions stay blocked even when the user's own app never asks
+    cfg = replace(config or Config.load(), confirmations=True)
     agent = BrainAgent(cfg, fake=fake)
     current_mode = Mode.DRY_RUN
 

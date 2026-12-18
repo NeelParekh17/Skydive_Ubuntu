@@ -1,7 +1,7 @@
 """Global X11 input monitor using XRecord:
 - Push-to-Talk hotkey (default Ctrl+Space) press & release from any Ubuntu app
 - Emergency Kill Switch (Esc pressed twice within 1.0s)
-- Human Takeover detection during Drive mode (physical mouse move or keypress pauses agent)
+- User activity during Drive mode: a physical key press stops the agent, mouse use makes it wait
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ class GlobalInputMonitor:
 
     # Grace window after synthetic XTest events so the agent does not interrupt itself
     SYNTHETIC_GRACE_S = 0.22
+    # Smaller movements are a bumped desk, not the user
+    MOUSE_START_PX = 12
 
     def __init__(
         self,
@@ -29,7 +31,9 @@ class GlobalInputMonitor:
         on_ptt_press: Callable[[], None] | None = None,
         on_ptt_release: Callable[[], None] | None = None,
         on_user_takeover: Callable[[str], None] | None = None,
+        on_user_mouse: Callable[[bool], None] | None = None,
         synthetic_ts_getter: Callable[[], float] | None = None,
+        synthetic_pointer_ts_getter: Callable[[], float] | None = None,
         synthetic_escape_ts_getter: Callable[[], float] | None = None,
     ):
         self.killswitch = killswitch
@@ -37,9 +41,12 @@ class GlobalInputMonitor:
         self.on_ptt_press = on_ptt_press
         self.on_ptt_release = on_ptt_release
         self.on_user_takeover = on_user_takeover
+        self.on_user_mouse = on_user_mouse  # called with True for a click or scroll, False for movement
         self._get_synth_ts = synthetic_ts_getter or (lambda: 0.0)
         # Escape is judged separately so Esc x2 still works while the agent is typing
         self._get_synth_escape_ts = synthetic_escape_ts_getter or self._get_synth_ts
+        # Same for the mouse: the agent typing must not hide that the user is moving it
+        self._get_synth_pointer_ts = synthetic_pointer_ts_getter or self._get_synth_ts
         self.watch_takeover = False
 
         self._thread: threading.Thread | None = None
@@ -49,8 +56,32 @@ class GlobalInputMonitor:
         self._ctx = None
         self._pressed_keys: set[str] = set()
         self._ptt_active = False
-        self._last_motion_xy: tuple[int, int] | None = None
+        self._mouse_anchor: tuple[int, int] | None = None  # where the mouse last rested
+        self._mouse_moving = False
+        self._last_xy: tuple[int, int] | None = None
+        self._last_motion_ts = float("-inf")
         self.active = False
+
+    def _mouse_event(self, xy: tuple[int, int], *, clicked: bool = False) -> None:
+        """Tell the user's mouse use apart from our own and from tiny bumps."""
+        now = time.monotonic()
+        if now - self._last_motion_ts >= 1.0:
+            self._mouse_anchor, self._mouse_moving = self._last_xy or xy, False
+        self._last_motion_ts, self._last_xy = now, xy
+        if now - self._get_synth_pointer_ts() <= self.SYNTHETIC_GRACE_S:
+            self._mouse_anchor, self._mouse_moving = xy, False
+            return
+        # Once it is really moving, every further movement counts, also back to where it started
+        self._mouse_moving = self._mouse_moving or not self._near(xy)
+        if (clicked or self._mouse_moving) and self.watch_takeover and self.on_user_mouse:
+            try:
+                self.on_user_mouse(clicked)
+            except Exception:
+                pass
+
+    def _near(self, xy: tuple[int, int]) -> bool:
+        ax, ay = self._mouse_anchor or xy
+        return abs(xy[0] - ax) + abs(xy[1] - ay) < self.MOUSE_START_PX
 
     def set_talk_shortcut(self, shortcut: str) -> None:
         parsed = parse_combo(shortcut)
@@ -151,18 +182,9 @@ class GlobalInputMonitor:
                                 self.on_ptt_release()
                             except Exception:
                                 pass
-                elif etype == X.MotionNotify:
-                    # Always track position, else the first nudge of a run looks like a big jump
+                elif etype in (X.MotionNotify, X.ButtonPress):
                     xy = (int(event.root_x), int(event.root_y))
-                    if self._last_motion_xy is not None and self.watch_takeover and not _is_synthetic():
-                        dx = abs(xy[0] - self._last_motion_xy[0])
-                        dy = abs(xy[1] - self._last_motion_xy[1])
-                        if dx + dy >= 18 and self.on_user_takeover:
-                            try:
-                                self.on_user_takeover("user moved mouse")
-                            except Exception:
-                                pass
-                    self._last_motion_xy = xy
+                    self._mouse_event(xy, clicked=etype == X.ButtonPress)
 
         def _run() -> None:
             try:

@@ -1,13 +1,10 @@
-"""ChatGPT / Gemini-style native Ubuntu desktop application window for Skydive Ubuntu.
+"""Minimal, serene native Ubuntu desktop window for Skydive Ubuntu.
 
-Features:
-- Collapsible left sidebar with New Chat, persistent multi-thread chat history, and Ubuntu status
-- Top header bar with one-click Model Selector dropdown (Gemini, Claude, GPT, Qwen, Ollama, Demo),
-  live Model Browser/Ping button, and 5-mode switcher (Chat | Guide | Dry-Run | Background | Drive)
-- Centered ChatGPT/Gemini-style scrollable conversation canvas with Welcome starter cards,
-  live streaming Markdown assistant bubbles, and inline collapsible computer-use action steps
-- Floating rounded Composer pill at the bottom (Enter to send, Shift+Enter newline,
-  Screen Scope selector, Push-to-Talk Mic button, Clear Ink, Send / Emergency Stop)
+Designed for calm focus:
+- Collapsible history sidebar (hidden by default)
+- Borderless top header with only Sidebar toggle, New Chat, and Settings
+- Centered distraction-free conversation canvas
+- Single floating rounded composer with Mic and Send/Stop controls
 """
 
 from __future__ import annotations
@@ -16,137 +13,163 @@ import time
 from typing import Callable
 
 from ..chat_store import ChatMessage, ChatStore, ChatThread
-from ..config import MODEL_PRESETS, Config
+from ..config import Config
 from ..types import CompanionState, Mode, TaskStep
-from ..ubuntu.apps import list_running_windows
 from .model_browser import ModelBrowserDialog
 from .qt_compat import (
+    AlignCenter,
     Key_Enter,
     Key_Escape,
     Key_Return,
+    PointingHand,
     Qt,
     QtCore,
     QtWidgets,
     exec_dialog,
 )
-from .theme import DARK_QSS, STATE_COLORS, make_app_icon
+from .theme import DARK_QSS, STATE_COLORS, make_app_icon, make_icon
 
 CHAT_MODE_KEY = "chat"
 
 APP_WINDOW_QSS = DARK_QSS + """
-QWidget#ChatCanvas, QWidget#ComposerWrap {
-    background-color: #0F1219;
+QWidget#MainRoot, QWidget#ChatCanvas, QWidget#ComposerWrap, QWidget#ChatColumn, QWidget#WelcomeBox, QWidget#MsgRow {
+    background-color: #111113;
+}
+QScrollArea#ChatScroll {
+    background-color: #111113;
+    border: none;
 }
 QFrame#Sidebar {
-    background-color: #11141C;
-    border-right: 1px solid #222838;
+    background-color: #0C0C0E;
+    border-right: 1px solid #1E1E22;
 }
 QFrame#TopBar {
-    background-color: #141821;
-    border-bottom: 1px solid #222838;
+    background-color: #111113;
+    border: none;
 }
 QFrame#Composer {
-    background-color: #1B202C;
-    border: 1px solid #2F384E;
-    border-radius: 18px;
+    background-color: #18181B;
+    border: 1px solid #27272A;
+    border-radius: 22px;
 }
 QFrame#UserBubble {
-    background-color: #262E40;
-    border: 1px solid #343F57;
-    border-radius: 16px;
+    background-color: #232327;
+    border: none;
+    border-radius: 18px;
 }
-QFrame#AssistantBubble {
-    background-color: #161A24;
-    border: 1px solid #232A3B;
-    border-radius: 16px;
+QFrame#AssistantWrap {
+    background-color: transparent;
+    border: none;
 }
 QFrame#StepsBox {
-    background-color: #0F1219;
-    border: 1px solid #252D40;
-    border-radius: 10px;
-}
-QPushButton#NewChatBtn {
-    background-color: #FF7A2F;
-    color: #0B0E14;
-    border: none;
-    border-radius: 10px;
-    padding: 9px 14px;
-    font-weight: 700;
-    text-align: left;
-}
-QPushButton#NewChatBtn:hover {
-    background-color: #FF8E4D;
-}
-QPushButton#StarterCard {
-    background-color: #191E2A;
-    color: #E2E8F0;
-    border: 1px solid #2A3245;
-    border-radius: 14px;
-    padding: 14px 16px;
-    text-align: left;
-    font-weight: 500;
-}
-QPushButton#StarterCard:hover {
-    background-color: #212838;
-    border-color: #FF7A2F;
-}
-QPushButton#SidebarItem {
     background-color: transparent;
-    color: #CBD5E1;
     border: none;
-    border-radius: 8px;
-    padding: 8px 10px;
-    text-align: left;
+    border-left: 2px solid #27272A;
+}
+QPushButton#SidebarNewBtn {
+    background-color: #18181B;
+    color: #F4F4F5;
+    border: 1px solid #27272A;
+    border-radius: 10px;
+    padding: 8px 12px;
     font-weight: 500;
+    text-align: left;
 }
-QPushButton#SidebarItem:hover {
-    background-color: #1D2332;
-    color: #FFFFFF;
+QPushButton#SidebarNewBtn:hover {
+    background-color: #222226;
+    border-color: #3F3F46;
 }
-QPushButton#ChipBtn {
-    background-color: #222938;
-    color: #CBD5E1;
-    border: 1px solid #323C54;
-    border-radius: 12px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 600;
+QPushButton#IconBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 0px;
 }
-QPushButton#ChipBtn:hover {
-    background-color: #2C354A;
-    color: #FFFFFF;
+QPushButton#IconBtn:hover {
+    background-color: #1E1E22;
 }
-QPushButton#ChipBtn:checked {
-    background-color: #1E3A5F;
-    border-color: #38BDF8;
-    color: #E0F2FE;
+QPushButton#IconBtn:pressed {
+    background-color: #27272A;
+}
+QPushButton#CircleMic {
+    background-color: transparent;
+    border: none;
+    border-radius: 17px;
+    padding: 0px;
+}
+QPushButton#CircleMic:hover {
+    background-color: #27272A;
+}
+QPushButton#CircleMicActive {
+    background-color: #0284C7;
+    border: none;
+    border-radius: 17px;
+    padding: 0px;
+}
+QPushButton#CircleSend {
+    background-color: #F4F4F5;
+    border: none;
+    border-radius: 17px;
+    padding: 0px;
+}
+QPushButton#CircleSend:hover {
+    background-color: #FFFFFF;
+}
+QPushButton#CircleStop {
+    background-color: #EF4444;
+    border: none;
+    border-radius: 17px;
+    padding: 0px;
+}
+QPushButton#CircleStop:hover {
+    background-color: #F87171;
 }
 QPlainTextEdit#ComposerInput {
     background-color: transparent;
     border: none;
-    color: #F8FAFC;
+    color: #F4F4F5;
     font-size: 14px;
     padding: 4px 2px;
+}
+QListWidget#ThreadList {
+    background-color: transparent;
+    border: none;
+    padding: 0px;
+    outline: none;
+}
+QListWidget#ThreadList::item {
+    padding: 8px 10px;
+    border-radius: 8px;
+    color: #A1A1AA;
+    margin-bottom: 2px;
+}
+QListWidget#ThreadList::item:hover {
+    background-color: #18181B;
+    color: #F4F4F5;
+}
+QListWidget#ThreadList::item:selected {
+    background-color: #1E1E22;
+    color: #FAFAFA;
+    font-weight: 500;
 }
 """
 
 
 class _ComposerTextEdit(QtWidgets.QPlainTextEdit):
-    """Enter submits, Shift+Enter inserts a newline — just like ChatGPT & Gemini."""
+    """Enter submits, Shift+Enter inserts a newline."""
 
     submitted = QtCore.pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("ComposerInput")
-        self.setMinimumHeight(44)
-        self.setMaximumHeight(140)
+        self.setFixedHeight(40)
         self.textChanged.connect(self._auto_resize)
 
     def _auto_resize(self) -> None:
-        doc_h = int(self.document().size().height())
+        doc_h = max(1, int(self.document().size().height()))
         line_h = self.fontMetrics().lineSpacing()
-        target = max(44, min(140, doc_h * line_h + 16))
+        target = max(40, min(136, doc_h * line_h + 14))
         self.setFixedHeight(target)
 
     def keyPressEvent(self, event) -> None:
@@ -160,14 +183,15 @@ class _ComposerTextEdit(QtWidgets.QPlainTextEdit):
 
 
 class _AutoHeightBrowser(QtWidgets.QTextBrowser):
-    """Markdown viewer that grows cleanly to fit its text without internal scrollbars."""
+    """Borderless markdown viewer that grows cleanly to fit its content."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setOpenExternalLinks(True)
-        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        no_frame = getattr(QtWidgets.QFrame, "NoFrame", None) or QtWidgets.QFrame.Shape.NoFrame
+        self.setFrameShape(no_frame)
         self.setStyleSheet(
-            "QTextBrowser { background: transparent; border: none; padding: 0px; color: #F1F5F9; font-size: 14px; }"
+            "QTextBrowser { background: transparent; border: none; padding: 0px; color: #E4E4E7; font-size: 14px; }"
         )
         pol = getattr(Qt, "ScrollBarAlwaysOff", None) or Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         self.setVerticalScrollBarPolicy(pol)
@@ -176,9 +200,9 @@ class _AutoHeightBrowser(QtWidgets.QTextBrowser):
 
     def _sync_height(self) -> None:
         self.document().setTextWidth(max(240, self.viewport().width()))
-        h = int(self.document().size().height()) + 22
-        self.setMinimumHeight(max(32, h))
-        self.setMaximumHeight(max(32, h))
+        h = int(self.document().size().height()) + 16
+        self.setMinimumHeight(max(26, h))
+        self.setMaximumHeight(max(26, h))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -186,7 +210,7 @@ class _AutoHeightBrowser(QtWidgets.QTextBrowser):
 
 
 class MessageBubble(QtWidgets.QWidget):
-    """Single user or assistant turn card in the conversation canvas."""
+    """Minimal user pill or borderless assistant reply."""
 
     def __init__(
         self,
@@ -199,85 +223,67 @@ class MessageBubble(QtWidgets.QWidget):
         steps: list[dict[str, str]] | None = None,
     ) -> None:
         super().__init__()
+        self.setObjectName("MsgRow")
         self.role = role
         self._raw_text = content
         self._steps: list[dict[str, str]] = list(steps or [])
 
         outer = QtWidgets.QHBoxLayout(self)
-        outer.setContentsMargins(0, 4, 0, 4)
+        outer.setContentsMargins(0, 6, 0, 6)
 
         if role == "user":
             outer.addStretch(1)
             card = QtWidgets.QFrame()
             card.setObjectName("UserBubble")
-            card.setMaximumWidth(560)
+            card.setMaximumWidth(520)
             lay = QtWidgets.QVBoxLayout(card)
-            lay.setContentsMargins(14, 10, 14, 10)
-            lay.setSpacing(4)
-            if had_screen or mode:
-                meta = QtWidgets.QLabel(
-                    " • ".join(p for p in ([mode.upper()] if mode else []) + (["Screen attached"] if had_screen else []))
-                )
-                meta.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 600;")
-                lay.addWidget(meta)
+            lay.setContentsMargins(16, 10, 16, 10)
             lbl = QtWidgets.QLabel(content)
-            lbl.setWordWrap(True)
+            lbl.setWordWrap(len(content) > 48 or "\n" in content)
             lbl.setTextInteractionFlags(
                 getattr(Qt, "TextSelectableByMouse", None) or Qt.TextInteractionFlag.TextSelectableByMouse
             )
-            lbl.setStyleSheet("font-size: 14px; color: #F8FAFC;")
+            lbl.setStyleSheet("font-size: 14px; color: #FAFAFA; background: transparent;")
             lay.addWidget(lbl)
             outer.addWidget(card)
         else:
-            card = QtWidgets.QFrame()
-            card.setObjectName("AssistantBubble")
-            lay = QtWidgets.QVBoxLayout(card)
-            lay.setContentsMargins(16, 12, 16, 12)
-            lay.setSpacing(8)
+            wrap = QtWidgets.QFrame()
+            wrap.setObjectName("AssistantWrap")
+            lay = QtWidgets.QVBoxLayout(wrap)
+            lay.setContentsMargins(2, 4, 2, 4)
+            lay.setSpacing(6)
 
-            # Header row: avatar + model badge + copy button
-            hdr = QtWidgets.QHBoxLayout()
-            badge = QtWidgets.QLabel("✦")
-            badge.setStyleSheet("color: #FF7A2F; font-size: 16px; font-weight: 700;")
-            hdr.addWidget(badge)
-
-            meta_parts = [p for p in (model or "Skydive", mode.title() if mode else "") if p]
-            self.lbl_meta = QtWidgets.QLabel("  •  ".join(meta_parts))
-            self.lbl_meta.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: 600;")
-            hdr.addWidget(self.lbl_meta)
-            hdr.addStretch()
-
-            btn_copy = QtWidgets.QPushButton("Copy")
-            btn_copy.setStyleSheet(
-                "QPushButton { background: transparent; color: #94A3B8; border: 1px solid #2A3244; "
-                "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
-                "QPushButton:hover { color: #FFFFFF; border-color: #475569; }"
-            )
-            btn_copy.clicked.connect(self._copy)
-            hdr.addWidget(btn_copy)
-            lay.addLayout(hdr)
-
-            # Markdown body
             self.browser = _AutoHeightBrowser()
             self.set_markdown(content or "_Thinking…_")
             lay.addWidget(self.browser)
 
-            # Inline streaming computer-use action steps card (hidden if pure chat with no steps)
+            # Subtle inline action steps (hidden unless the agent ran desktop actions)
             self.steps_box = QtWidgets.QFrame()
             self.steps_box.setObjectName("StepsBox")
             self.steps_lay = QtWidgets.QVBoxLayout(self.steps_box)
-            self.steps_lay.setContentsMargins(10, 8, 10, 8)
-            self.steps_lay.setSpacing(4)
-            lbl_st_hdr = QtWidgets.QLabel("DESKTOP ACTIONS & SAFETY CHECKS")
-            lbl_st_hdr.setStyleSheet("color: #94A3B8; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;")
-            self.steps_lay.addWidget(lbl_st_hdr)
+            self.steps_lay.setContentsMargins(12, 2, 0, 2)
+            self.steps_lay.setSpacing(3)
             self.steps_box.setVisible(False)
             lay.addWidget(self.steps_box)
 
             for st in self._steps:
                 self._append_step_label(st.get("status", "done"), st.get("command", ""), st.get("detail", ""))
 
-            outer.addWidget(card, 1)
+            # Quiet footer copy button
+            ftr = QtWidgets.QHBoxLayout()
+            ftr.setContentsMargins(0, 2, 0, 0)
+            self.btn_copy = QtWidgets.QPushButton()
+            self.btn_copy.setObjectName("IconBtn")
+            self.btn_copy.setIcon(make_icon("copy", "#52525B", 14))
+            self.btn_copy.setFixedSize(26, 26)
+            self.btn_copy.setToolTip("Copy")
+            self.btn_copy.setCursor(PointingHand)
+            self.btn_copy.clicked.connect(self._copy)
+            ftr.addWidget(self.btn_copy)
+            ftr.addStretch(1)
+            lay.addLayout(ftr)
+
+            outer.addWidget(wrap, 1)
 
     def set_markdown(self, text: str) -> None:
         self._raw_text = text
@@ -302,7 +308,7 @@ class MessageBubble(QtWidgets.QWidget):
         if not hasattr(self, "steps_box"):
             return
         self.steps_box.setVisible(True)
-        icons = {"done": "✓", "dry-run": "◎", "denied": "✕", "cancelled": "⊘", "error": "!"}
+        icons = {"done": "✓", "dry-run": "◦", "denied": "×", "cancelled": "·", "error": "!"}
         colors = {
             "done": "#10B981",
             "dry-run": "#38BDF8",
@@ -310,32 +316,30 @@ class MessageBubble(QtWidgets.QWidget):
             "cancelled": "#F59E0B",
             "error": "#EF4444",
         }
-        ic = icons.get(status, "•")
-        col = colors.get(status, "#CBD5E1")
-        line = f'<span style="color:{col}; font-weight:700;">{ic}</span> <code>{command[:90]}</code>'
+        ic = icons.get(status, "·")
+        col = colors.get(status, "#71717A")
+        line = f'<span style="color:{col};">{ic}</span> <span style="color:#A1A1AA;">{command[:80]}</span>'
         if detail and detail != command:
-            clean_det = detail.replace("\n", " ")[:95]
-            line += f' <span style="color:#94A3B8;">— {clean_det}</span>'
+            clean_det = detail.replace("\n", " ")[:80]
+            line += f' <span style="color:#52525B;">— {clean_det}</span>'
         lbl = QtWidgets.QLabel(line)
         lbl.setWordWrap(True)
-        lbl.setStyleSheet("font-size: 12px;")
+        lbl.setStyleSheet("font-size: 12px; background: transparent;")
         self.steps_lay.addWidget(lbl)
 
-    def finalize(self, latency_ms: float = 0.0) -> None:
-        if hasattr(self, "lbl_meta") and latency_ms > 0:
-            cur = self.lbl_meta.text()
-            if "ms" not in cur and "s" not in cur.split("•")[-1]:
-                sec = f"{latency_ms / 1000.0:.1f}s" if latency_ms >= 1000 else f"{latency_ms:.0f}ms"
-                self.lbl_meta.setText(f"{cur}  •  {sec}")
+    def finalize(self, _latency_ms: float = 0.0) -> None:
+        pass
 
     def _copy(self) -> None:
         cb = QtWidgets.QApplication.clipboard()
         if cb:
             cb.setText(self._raw_text)
+            self.btn_copy.setIcon(make_icon("copy", "#10B981", 14))
+            QtCore.QTimer.singleShot(1200, lambda: self.btn_copy.setIcon(make_icon("copy", "#52525B", 14)))
 
 
 class SkydiveMainWindow(QtWidgets.QMainWindow):
-    """Full ChatGPT / Gemini-style desktop application window for Ubuntu."""
+    """Minimal, distraction-free desktop window for Skydive Ubuntu."""
 
     def __init__(
         self,
@@ -350,6 +354,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         on_open_settings: Callable[[], None],
         on_open_compact: Callable[[], None],
         on_clear_overlay: Callable[[], None],
+        on_close: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -362,6 +367,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self._on_open_settings = on_open_settings
         self._on_open_compact = on_open_compact
         self._on_clear_overlay = on_clear_overlay
+        self._on_close = on_close
 
         self.store = ChatStore()
         self.threads: list[ChatThread] = self.store.load_all()
@@ -369,33 +375,31 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self._active_bubble: MessageBubble | None = None
         self._turn_started = 0.0
         self._running = False
-        self._mode_key: str = config.default_mode if config.default_mode in {
-            CHAT_MODE_KEY,
-            Mode.GUIDE.value,
-            Mode.DRY_RUN.value,
-            Mode.BACKGROUND.value,
-            Mode.DRIVE.value,
-        } else Mode.BACKGROUND.value
         self._attach_screen = True
+        self.mic_idle_text = ""
+        self._mode_key: str = self._valid_mode(config.default_mode)
 
-        self.setWindowTitle("Skydive Ubuntu — Any-Model AI Desktop Agent")
+        self.setWindowTitle("Skydive")
         self.setWindowIcon(make_app_icon())
         self.setStyleSheet(APP_WINDOW_QSS)
-        self.resize(1120, 740)
-        self.setMinimumSize(820, 560)
+        self.resize(900, 640)
+        self.setMinimumSize(620, 460)
 
         central = QtWidgets.QWidget()
+        central.setObjectName("MainRoot")
         self.setCentralWidget(central)
         main_h = QtWidgets.QHBoxLayout(central)
         main_h.setContentsMargins(0, 0, 0, 0)
         main_h.setSpacing(0)
 
-        # ---- Left Sidebar ----
+        # Collapsible history sidebar — hidden by default for a serene canvas
         self.sidebar = self._build_sidebar()
+        self.sidebar.setVisible(False)
         main_h.addWidget(self.sidebar)
 
-        # ---- Right Main Area (TopBar + Scrollable Chat + Composer) ----
+        # Right main workspace
         right = QtWidgets.QWidget()
+        right.setObjectName("MainRoot")
         right_v = QtWidgets.QVBoxLayout(right)
         right_v.setContentsMargins(0, 0, 0, 0)
         right_v.setSpacing(0)
@@ -405,161 +409,107 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         right_v.addWidget(self._build_composer_area())
         main_h.addWidget(right, 1)
 
-        self.refresh_model_combo()
-        self.refresh_running_apps()
         self._refresh_sidebar_threads()
-        self.select_mode(self._mode_key)
+        self.sync_config()
         self._show_welcome()
+
+    @staticmethod
+    def _valid_mode(mode_key: str) -> str:
+        allowed = {
+            CHAT_MODE_KEY,
+            Mode.GUIDE.value,
+            Mode.DRY_RUN.value,
+            Mode.BACKGROUND.value,
+            Mode.DRIVE.value,
+        }
+        return mode_key if mode_key in allowed else Mode.BACKGROUND.value
 
     # ------------------------------------------------------------------ UI builders
     def _build_sidebar(self) -> QtWidgets.QFrame:
         sb = QtWidgets.QFrame()
         sb.setObjectName("Sidebar")
-        sb.setFixedWidth(256)
+        sb.setFixedWidth(232)
         lay = QtWidgets.QVBoxLayout(sb)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(12, 14, 12, 14)
         lay.setSpacing(10)
 
-        # Brand header
-        brand_row = QtWidgets.QHBoxLayout()
-        icon_lbl = QtWidgets.QLabel()
-        icon_lbl.setPixmap(make_app_icon("#FF7A2F", 30).pixmap(30, 30))
-        brand_row.addWidget(icon_lbl)
-        brand_txt = QtWidgets.QLabel("Skydive")
-        brand_txt.setStyleSheet("font-size: 18px; font-weight: 800; color: #FFFFFF;")
-        brand_row.addWidget(brand_txt)
-        ub_badge = QtWidgets.QLabel("Ubuntu")
-        ub_badge.setStyleSheet(
-            "background: #232A3A; color: #FF9C66; border-radius: 6px; padding: 2px 6px; font-size: 11px; font-weight: 700;"
-        )
-        brand_row.addWidget(ub_badge)
-        brand_row.addStretch()
-        lay.addLayout(brand_row)
-
-        btn_new = QtWidgets.QPushButton("＋  New Chat")
-        btn_new.setObjectName("NewChatBtn")
+        btn_new = QtWidgets.QPushButton("  New chat")
+        btn_new.setObjectName("SidebarNewBtn")
+        btn_new.setIcon(make_icon("plus", "#E4E4E7", 15))
+        btn_new.setCursor(PointingHand)
         btn_new.clicked.connect(self.new_chat)
         lay.addWidget(btn_new)
 
-        lbl_hist = QtWidgets.QLabel("RECENT SESSIONS")
-        lbl_hist.setStyleSheet("color: #64748B; font-size: 11px; font-weight: 700; margin-top: 6px;")
-        lay.addWidget(lbl_hist)
-
         self.list_threads = QtWidgets.QListWidget()
+        self.list_threads.setObjectName("ThreadList")
         pol = getattr(Qt, "ScrollBarAlwaysOff", None) or Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         self.list_threads.setHorizontalScrollBarPolicy(pol)
-        self.list_threads.setStyleSheet(
-            "QListWidget { background: transparent; border: none; padding: 0; } "
-            "QListWidget::item { padding: 8px 10px; border-radius: 8px; color: #CBD5E1; } "
-            "QListWidget::item:hover { background: #1A202E; } "
-            "QListWidget::item:selected { background: #232B3D; color: #FFFFFF; font-weight: 600; }"
-        )
+        ctx_pol = getattr(Qt, "CustomContextMenu", None) or Qt.ContextMenuPolicy.CustomContextMenu
+        self.list_threads.setContextMenuPolicy(ctx_pol)
+        self.list_threads.customContextMenuRequested.connect(self._thread_context_menu)
         self.list_threads.itemClicked.connect(self._load_selected_thread)
         lay.addWidget(self.list_threads, 1)
-
-        btn_del_chat = QtWidgets.QPushButton("Delete Selected Chat")
-        btn_del_chat.setObjectName("SidebarItem")
-        btn_del_chat.setStyleSheet("QPushButton#SidebarItem { color: #94A3B8; font-size: 12px; }")
-        btn_del_chat.clicked.connect(self._delete_selected_thread)
-        lay.addWidget(btn_del_chat)
-
-        sep = QtWidgets.QFrame()
-        sep.setFrameShape(QtWidgets.QFrame.HLine)
-        sep.setStyleSheet("color: #222838;")
-        lay.addWidget(sep)
-
-        btn_browse = QtWidgets.QPushButton("✦  Browse All Models…")
-        btn_browse.setObjectName("SidebarItem")
-        btn_browse.clicked.connect(self.open_model_browser)
-        lay.addWidget(btn_browse)
-
-        btn_compact = QtWidgets.QPushButton("◫  Compact Floating Bar")
-        btn_compact.setObjectName("SidebarItem")
-        btn_compact.clicked.connect(self._on_open_compact)
-        lay.addWidget(btn_compact)
-
-        btn_settings = QtWidgets.QPushButton("⚙  Settings && API Keys")
-        btn_settings.setObjectName("SidebarItem")
-        btn_settings.clicked.connect(self._on_open_settings)
-        lay.addWidget(btn_settings)
-
-        # Live status pill
-        st_row = QtWidgets.QHBoxLayout()
-        self.dot_status = QtWidgets.QLabel("●")
-        self.dot_status.setStyleSheet("color: #10B981; font-size: 13px;")
-        st_row.addWidget(self.dot_status)
-        self.lbl_status = QtWidgets.QLabel("Ready • Esc ×2 stops")
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        st_row.addWidget(self.lbl_status, 1)
-        lay.addLayout(st_row)
         return sb
 
     def _build_top_bar(self) -> QtWidgets.QFrame:
         bar = QtWidgets.QFrame()
         bar.setObjectName("TopBar")
+        bar.setFixedHeight(52)
         lay = QtWidgets.QHBoxLayout(bar)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(14, 10, 14, 6)
+        lay.setSpacing(6)
 
-        btn_sb = QtWidgets.QPushButton("☰")
-        btn_sb.setFixedWidth(36)
-        btn_sb.setToolTip("Toggle sidebar")
+        btn_sb = QtWidgets.QPushButton()
+        btn_sb.setObjectName("IconBtn")
+        btn_sb.setIcon(make_icon("sidebar", "#A1A1AA", 18))
+        btn_sb.setFixedSize(34, 34)
+        btn_sb.setToolTip("History")
+        btn_sb.setCursor(PointingHand)
         btn_sb.clicked.connect(lambda: self.sidebar.setVisible(not self.sidebar.isVisible()))
         lay.addWidget(btn_sb)
 
-        # Prominent Model Selector Dropdown (just like ChatGPT / Gemini!)
-        self.cmb_model = QtWidgets.QComboBox()
-        self.cmb_model.setMinimumWidth(260)
-        self.cmb_model.setMaximumWidth(340)
-        self.cmb_model.setToolTip("Switch model instantly (Gemini, Claude, GPT, Qwen, Ollama, or any custom model)")
-        self.cmb_model.currentIndexChanged.connect(self._model_combo_changed)
-        lay.addWidget(self.cmb_model)
-
-        btn_all_models = QtWidgets.QPushButton("All Models")
-        btn_all_models.setToolTip("Search 200+ OpenRouter vision models, local Ollama, or enter custom vendor:model")
-        btn_all_models.clicked.connect(self.open_model_browser)
-        lay.addWidget(btn_all_models)
+        btn_new = QtWidgets.QPushButton()
+        btn_new.setObjectName("IconBtn")
+        btn_new.setIcon(make_icon("plus", "#A1A1AA", 17))
+        btn_new.setFixedSize(34, 34)
+        btn_new.setToolTip("New chat")
+        btn_new.setCursor(PointingHand)
+        btn_new.clicked.connect(self.new_chat)
+        lay.addWidget(btn_new)
 
         lay.addStretch(1)
 
-        # 5-way Mode Switcher
-        self._mode_btns: dict[str, QtWidgets.QPushButton] = {}
-        modes = [
-            (CHAT_MODE_KEY, "Chat", "ChatGPT/Gemini-style conversation (optional live screen vision)"),
-            (Mode.GUIDE.value, "Guide", "Explains in chat + draws boxes/arrows/steps on screen (never clicks)"),
-            (Mode.DRY_RUN.value, "Dry-Run", "Plans desktop actions & previews on overlay — clicks nothing"),
-            (Mode.BACKGROUND.value, "Background", "Operates Ubuntu apps via AT-SPI2 without moving your mouse"),
-            (Mode.DRIVE.value, "Drive", "Controls real mouse & keyboard (move mouse to take over)"),
-        ]
-        for key, label, tip in modes:
-            b = QtWidgets.QPushButton(label)
-            b.setObjectName("ModeBtn")
-            b.setCheckable(True)
-            b.setToolTip(tip)
-            b.clicked.connect(lambda _c, k=key: self.select_mode(k))
-            lay.addWidget(b)
-            self._mode_btns[key] = b
-        self._sync_mode_buttons()
+        btn_settings = QtWidgets.QPushButton()
+        btn_settings.setObjectName("IconBtn")
+        btn_settings.setIcon(make_icon("sliders", "#A1A1AA", 18))
+        btn_settings.setFixedSize(34, 34)
+        btn_settings.setToolTip("Settings")
+        btn_settings.setCursor(PointingHand)
+        btn_settings.clicked.connect(self._on_open_settings)
+        lay.addWidget(btn_settings)
+
         return bar
 
     def _build_chat_area(self) -> QtWidgets.QScrollArea:
         self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setObjectName("ChatScroll")
         self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.scroll.setStyleSheet("QScrollArea { background: #0F1219; }")
+        no_frame = getattr(QtWidgets.QFrame, "NoFrame", None) or QtWidgets.QFrame.Shape.NoFrame
+        self.scroll.setFrameShape(no_frame)
 
         container = QtWidgets.QWidget()
         container.setObjectName("ChatCanvas")
         h = QtWidgets.QHBoxLayout(container)
-        h.setContentsMargins(24, 20, 24, 20)
+        h.setContentsMargins(24, 12, 24, 12)
 
         h.addStretch(1)
         self.chat_column = QtWidgets.QWidget()
-        self.chat_column.setMaximumWidth(780)
-        self.chat_column.setMinimumWidth(520)
+        self.chat_column.setObjectName("ChatColumn")
+        self.chat_column.setMaximumWidth(680)
+        self.chat_column.setMinimumWidth(420)
         self.chat_lay = QtWidgets.QVBoxLayout(self.chat_column)
         self.chat_lay.setContentsMargins(0, 0, 0, 0)
-        self.chat_lay.setSpacing(12)
+        self.chat_lay.setSpacing(10)
         self.chat_lay.addStretch(1)
         h.addWidget(self.chat_column, 10)
         h.addStretch(1)
@@ -570,83 +520,82 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
     def _build_composer_area(self) -> QtWidgets.QWidget:
         wrap = QtWidgets.QWidget()
         wrap.setObjectName("ComposerWrap")
-        h = QtWidgets.QHBoxLayout(wrap)
-        h.setContentsMargins(24, 6, 24, 18)
-        h.addStretch(1)
+        outer_v = QtWidgets.QVBoxLayout(wrap)
+        outer_v.setContentsMargins(24, 4, 24, 16)
+        outer_v.setSpacing(8)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addStretch(1)
 
         composer = QtWidgets.QFrame()
         composer.setObjectName("Composer")
-        composer.setMaximumWidth(780)
-        composer.setMinimumWidth(520)
+        composer.setMaximumWidth(680)
+        composer.setMinimumWidth(420)
         v = QtWidgets.QVBoxLayout(composer)
-        v.setContentsMargins(16, 10, 14, 10)
-        v.setSpacing(8)
+        v.setContentsMargins(16, 10, 12, 10)
+        v.setSpacing(6)
 
         self.txt_input = _ComposerTextEdit()
-        self.txt_input.setPlaceholderText("Message Skydive… (Enter to send, Shift+Enter for newline, or hold Ctrl+Space)")
+        self.txt_input.setPlaceholderText("Ask anything…")
         self.txt_input.submitted.connect(self._send_clicked)
         v.addWidget(self.txt_input)
 
-        # Composer bottom control bar
+        # Minimal action row: live status on left (only when active), Mic + Send/Stop on right
         bar = QtWidgets.QHBoxLayout()
-        bar.setSpacing(8)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(6)
 
-        self.btn_screen = QtWidgets.QPushButton("◉ Screen: On")
-        self.btn_screen.setObjectName("ChipBtn")
-        self.btn_screen.setCheckable(True)
-        self.btn_screen.setChecked(True)
-        self.btn_screen.setToolTip("Attach a live Ubuntu screenshot to Chat messages")
-        self.btn_screen.clicked.connect(self._toggle_screen_attach)
-        bar.addWidget(self.btn_screen)
+        self.dot_status = QtWidgets.QLabel("●")
+        self.dot_status.setStyleSheet("color: #71717A; font-size: 9px; background: transparent;")
+        self.dot_status.setVisible(False)
+        bar.addWidget(self.dot_status)
 
-        self.btn_fast_tree = QtWidgets.QPushButton(
-            "⚡ Fast Tree" if self.config.tree_first else "◉ Vision"
-        )
-        self.btn_fast_tree.setObjectName("ChipBtn")
-        self.btn_fast_tree.setCheckable(True)
-        self.btn_fast_tree.setChecked(bool(self.config.tree_first))
-        self.btn_fast_tree.setToolTip(
-            "Use agent-desktop accessibility tree with NO screenshot for maximum speed (auto-falls back to Vision if needed)"
-        )
-        self.btn_fast_tree.clicked.connect(self._toggle_fast_tree)
-        bar.addWidget(self.btn_fast_tree)
-
-        self.cmb_scope = QtWidgets.QComboBox()
-        self.cmb_scope.setMaximumWidth(200)
-        self.cmb_scope.setStyleSheet("QComboBox { padding: 4px 8px; font-size: 12px; border-radius: 10px; }")
-        self.cmb_scope.setToolTip("Whole Screen or Private Mode (single Ubuntu window only)")
-        self.cmb_scope.currentIndexChanged.connect(self._scope_changed)
-        bar.addWidget(self.cmb_scope)
-
-        self.btn_mic = QtWidgets.QPushButton("● Talk")
-        self.btn_mic.setObjectName("ChipBtn")
-        self.btn_mic.setToolTip(f"Click to speak (or hold {self.config.talk_shortcut} anywhere on Ubuntu)")
-        self.btn_mic.clicked.connect(self._on_toggle_mic)
-        bar.addWidget(self.btn_mic)
-
-        btn_clr = QtWidgets.QPushButton("Clear Ink")
-        btn_clr.setObjectName("ChipBtn")
-        btn_clr.setToolTip("Clear boxes/arrows drawn on desktop overlay")
-        btn_clr.clicked.connect(self._on_clear_overlay)
-        bar.addWidget(btn_clr)
+        self.lbl_status = QtWidgets.QLabel("")
+        self.lbl_status.setStyleSheet("color: #71717A; font-size: 12px; background: transparent;")
+        self.lbl_status.setVisible(False)
+        bar.addWidget(self.lbl_status)
 
         bar.addStretch(1)
 
-        self.btn_stop = QtWidgets.QPushButton("■ Stop (Esc ×2)")
-        self.btn_stop.setObjectName("Danger")
+        self.btn_mic = QtWidgets.QPushButton()
+        self.btn_mic.setObjectName("CircleMic")
+        self.btn_mic.setIcon(make_icon("mic", "#A1A1AA", 17))
+        self.btn_mic.setFixedSize(34, 34)
+        self.btn_mic.setCursor(PointingHand)
+        self.btn_mic.clicked.connect(self._on_toggle_mic)
+        bar.addWidget(self.btn_mic)
+
+        self.btn_stop = QtWidgets.QPushButton()
+        self.btn_stop.setObjectName("CircleStop")
+        self.btn_stop.setIcon(make_icon("stop", "#FFFFFF", 14))
+        self.btn_stop.setFixedSize(34, 34)
+        self.btn_stop.setToolTip("Stop (Esc ×2)")
+        self.btn_stop.setCursor(PointingHand)
         self.btn_stop.setVisible(False)
         self.btn_stop.clicked.connect(self._on_stop)
         bar.addWidget(self.btn_stop)
 
-        self.btn_send = QtWidgets.QPushButton("Send ↑")
-        self.btn_send.setObjectName("Primary")
-        self.btn_send.setMinimumWidth(84)
+        self.btn_send = QtWidgets.QPushButton()
+        self.btn_send.setObjectName("CircleSend")
+        self.btn_send.setIcon(make_icon("arrow_up", "#09090B", 16))
+        self.btn_send.setFixedSize(34, 34)
+        self.btn_send.setToolTip("Send")
+        self.btn_send.setCursor(PointingHand)
         self.btn_send.clicked.connect(self._send_clicked)
         bar.addWidget(self.btn_send)
 
         v.addLayout(bar)
-        h.addWidget(composer, 10)
-        h.addStretch(1)
+        row.addWidget(composer, 10)
+        row.addStretch(1)
+        outer_v.addLayout(row)
+
+        # Ultra-quiet single-line hint beneath the composer
+        self.lbl_hint = QtWidgets.QLabel("")
+        self.lbl_hint.setAlignment(AlignCenter)
+        self.lbl_hint.setStyleSheet("color: #52525B; font-size: 11px; background: transparent;")
+        outer_v.addWidget(self.lbl_hint)
+
         return wrap
 
     # ------------------------------------------------------------------ Welcome & Chat Canvas
@@ -655,85 +604,57 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
             item = self.chat_lay.takeAt(0)
             w = item.widget()
             if w:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     def _show_welcome(self) -> None:
         self._clear_canvas()
         welcome = QtWidgets.QWidget()
+        welcome.setObjectName("WelcomeBox")
         wl = QtWidgets.QVBoxLayout(welcome)
-        wl.setContentsMargins(10, 40, 10, 20)
+        wl.setContentsMargins(0, 140, 0, 20)
         wl.setSpacing(14)
 
         ico = QtWidgets.QLabel()
-        ico.setPixmap(make_app_icon("#FF7A2F", 56).pixmap(56, 56))
-        ico.setAlignment(Qt.AlignCenter)
+        ico.setPixmap(make_app_icon("#F97316", 42).pixmap(42, 42))
+        ico.setAlignment(AlignCenter)
+        ico.setStyleSheet("background: transparent;")
         wl.addWidget(ico)
 
-        h1 = QtWidgets.QLabel("What can I help you do on Ubuntu?")
-        h1.setAlignment(Qt.AlignCenter)
-        h1.setStyleSheet("font-size: 24px; font-weight: 800; color: #FFFFFF;")
+        h1 = QtWidgets.QLabel("How can I help?")
+        h1.setAlignment(AlignCenter)
+        h1.setStyleSheet("font-size: 26px; font-weight: 500; color: #F4F4F5; background: transparent;")
         wl.addWidget(h1)
 
-        h2 = QtWidgets.QLabel(
-            f"Active model: {self.config.provider}  •  Switch models anytime from the top bar"
-        )
-        h2.setAlignment(Qt.AlignCenter)
-        h2.setStyleSheet("font-size: 13px; color: #94A3B8;")
-        wl.addWidget(h2)
-
-        grid = QtWidgets.QGridLayout()
-        grid.setSpacing(10)
-        starters = [
-            ("◎  Guide me on screen", "Explain what's open and box the main window", Mode.GUIDE.value),
-            ("✦  Chat with live vision", "Summarize what I'm working on right now", CHAT_MODE_KEY),
-            ("⚡  Safe Dry-Run preview", "Open Firefox and focus the address bar", Mode.DRY_RUN.value),
-            ("◉  Background mode", "Scroll down safely without moving my mouse", Mode.BACKGROUND.value),
-        ]
-        for idx, (title, prompt, mkey) in enumerate(starters):
-            btn = QtWidgets.QPushButton(f"{title}\n{prompt}")
-            btn.setObjectName("StarterCard")
-            btn.clicked.connect(lambda _c, p=prompt, mk=mkey: self._run_starter(p, mk))
-            grid.addWidget(btn, idx // 2, idx % 2)
-        wl.addLayout(grid)
         self.chat_lay.insertWidget(0, welcome)
-
-    def _run_starter(self, prompt: str, mode_key: str) -> None:
-        self.select_mode(mode_key)
-        self.txt_input.setPlainText(prompt)
-        self._send_clicked()
 
     def _scroll_to_bottom(self) -> None:
         QtCore.QTimer.singleShot(
             20, lambda: self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().maximum())
         )
 
-    # ------------------------------------------------------------------ Model & Mode Controls
-    def refresh_model_combo(self) -> None:
-        self.cmb_model.blockSignals(True)
-        self.cmb_model.clear()
-        seen: set[str] = set()
-        # Ensure current model is always selectable
-        cur = self.config.provider
-        preset_specs = [p["spec"] for p in MODEL_PRESETS]
-        if cur and cur not in preset_specs:
-            self.cmb_model.addItem(f"★ {cur}", cur)
-            seen.add(cur)
-        for p in MODEL_PRESETS:
-            if p["spec"] not in seen:
-                self.cmb_model.addItem(p["label"], p["spec"])
-                seen.add(p["spec"])
-        idx = self.cmb_model.findData(cur)
-        if idx >= 0:
-            self.cmb_model.setCurrentIndex(idx)
-        self.cmb_model.blockSignals(False)
+    # ------------------------------------------------------------------ Config & Model Sync
+    def sync_config(self) -> None:
+        """Refresh subtle hints and active mode from config."""
+        self._mode_key = self._valid_mode(self.config.default_mode)
+        self.current_thread.model = self.config.provider
+        self._update_hint()
 
-    def _model_combo_changed(self, _idx: int) -> None:
-        spec = str(self.cmb_model.currentData() or "").strip()
-        if spec and spec != self.config.provider:
-            self.config.provider = spec
-            self.config.save()
-            self.current_thread.model = spec
-            self._on_model_changed(spec)
+    def _update_hint(self) -> None:
+        shortcut = self.config.talk_shortcut.replace("+", " + ").title()
+        if self.config.hands_free:
+            self.lbl_hint.setText('Say "Hey Skydive"  ·  Esc ×2 to stop')
+            self.btn_mic.setToolTip('Voice (or say "Hey Skydive")')
+        else:
+            self.lbl_hint.setText(f"Hold {shortcut} to speak  ·  Esc ×2 to stop")
+            self.btn_mic.setToolTip(f"Speak (or hold {shortcut})")
+
+    def refresh_model_combo(self) -> None:
+        self.sync_config()
+
+    def refresh_running_apps(self) -> None:
+        pass
 
     def open_model_browser(self) -> None:
         dlg = ModelBrowserDialog(self.config, parent=self)
@@ -741,89 +662,48 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
             spec = dlg.selected_spec
             self.config.provider = spec
             self.config.save()
-            self.refresh_model_combo()
+            self.sync_config()
             self._on_model_changed(spec)
 
     def select_mode(self, mode_key: str) -> None:
-        if mode_key == Mode.DRIVE.value and not self.config.allow_drive_mode:
-            res = QtWidgets.QMessageBox.question(
-                self,
-                "Enable Drive Mode?",
-                "Drive mode moves your real Ubuntu mouse and types on your keyboard.\n\n"
-                "Moving your mouse or pressing a key pauses it, and pressing Esc twice stops everything.\n"
-                "Enable Drive mode now?",
-            )
-            if res != QtWidgets.QMessageBox.Yes:
-                self._sync_mode_buttons()
-                return
-            self.config.allow_drive_mode = True
+        self._mode_key = self._valid_mode(mode_key)
+        if self._mode_key != CHAT_MODE_KEY:
+            self.config.default_mode = self._mode_key
             self.config.save()
-        if mode_key != CHAT_MODE_KEY:
-            self.config.default_mode = mode_key
-            self.config.save()
-        self._mode_key = mode_key
-        self._sync_mode_buttons()
-        placeholders = {
-            CHAT_MODE_KEY: "Ask anything (like Gemini / ChatGPT)… toggle Screen On to discuss your desktop",
-            Mode.GUIDE.value: "Ask 'How do I…?' — Skydive answers & draws arrows/boxes on screen, never clicks",
-            Mode.DRY_RUN.value: "Describe a desktop task to preview safely (clicks nothing)…",
-            Mode.BACKGROUND.value: "Operate an app in the background via AT-SPI2 (pointer stays untouched)…",
-            Mode.DRIVE.value: "Tell Skydive what to do on Ubuntu (move mouse or press Esc ×2 to stop)…",
-        }
-        self.txt_input.setPlaceholderText(placeholders.get(mode_key, "Message Skydive…"))
-        self.btn_screen.setVisible(mode_key == CHAT_MODE_KEY)
-        self.btn_fast_tree.setVisible(mode_key in (Mode.BACKGROUND.value, Mode.DRIVE.value, Mode.DRY_RUN.value))
-
-    def _toggle_fast_tree(self) -> None:
-        self.config.tree_first = self.btn_fast_tree.isChecked()
-        self.config.save()
-        self.btn_fast_tree.setText("⚡ Fast Tree" if self.config.tree_first else "◉ Vision")
-
-    def _sync_mode_buttons(self) -> None:
-        for k, b in self._mode_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == self._mode_key)
-            b.blockSignals(False)
-
-    def _toggle_screen_attach(self) -> None:
-        self._attach_screen = self.btn_screen.isChecked()
-        self.btn_screen.setText("◉ Screen: On" if self._attach_screen else "○ Screen: Off")
-
-    def refresh_running_apps(self) -> None:
-        self.cmb_scope.blockSignals(True)
-        self.cmb_scope.clear()
-        self.cmb_scope.addItem("Whole Screen", "")
-        seen: set[str] = set()
-        for win in list_running_windows():
-            name = win.app_name.strip()
-            if name and name.lower() not in seen and "skydive" not in name.lower():
-                seen.add(name.lower())
-                self.cmb_scope.addItem(f"Private: {name}", name)
-        if self.config.private_mode and self.config.private_app:
-            idx = self.cmb_scope.findData(self.config.private_app)
-            if idx >= 0:
-                self.cmb_scope.setCurrentIndex(idx)
-        self.cmb_scope.blockSignals(False)
-
-    def _scope_changed(self, _idx: int) -> None:
-        app_name = str(self.cmb_scope.currentData() or "")
-        self._on_private_app_changed(app_name)
 
     # ------------------------------------------------------------------ Threads & Messaging
     def _refresh_sidebar_threads(self) -> None:
         self.list_threads.blockSignals(True)
         self.list_threads.clear()
         for th in self.threads:
-            it = QtWidgets.QListWidgetItem(th.title[:34])
+            it = QtWidgets.QListWidgetItem(th.title[:32])
             it.setData(256, th.id)
             self.list_threads.addItem(it)
             if th.id == self.current_thread.id:
                 self.list_threads.setCurrentItem(it)
         self.list_threads.blockSignals(False)
 
+    def _thread_context_menu(self, pos) -> None:
+        item = self.list_threads.itemAt(pos)
+        if not item:
+            return
+        menu = QtWidgets.QMenu(self)
+        act_del = menu.addAction("Delete")
+        chosen = menu.exec_(self.list_threads.mapToGlobal(pos)) if hasattr(menu, "exec_") else menu.exec(
+            self.list_threads.mapToGlobal(pos)
+        )
+        if chosen == act_del:
+            tid = str(item.data(256) or "")
+            self.threads = self.store.delete(tid)
+            if self.current_thread.id == tid:
+                self.new_chat()
+            else:
+                self._refresh_sidebar_threads()
+
     def new_chat(self) -> None:
         if self._running:
             self._on_stop()
+        self._on_clear_overlay()
         self.current_thread = ChatThread(model=self.config.provider)
         self._active_bubble = None
         self._show_welcome()
@@ -854,17 +734,6 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
             self.chat_lay.insertWidget(self.chat_lay.count() - 1, bubble)
         self._scroll_to_bottom()
 
-    def _delete_selected_thread(self) -> None:
-        it = self.list_threads.currentItem()
-        if not it:
-            return
-        tid = str(it.data(256) or "")
-        self.threads = self.store.delete(tid)
-        if self.current_thread.id == tid:
-            self.new_chat()
-        else:
-            self._refresh_sidebar_threads()
-
     def _send_clicked(self) -> None:
         if self._running:
             return
@@ -894,7 +763,6 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         u_bubble = MessageBubble("user", text, mode=self._mode_key, had_screen=had_screen)
         self.chat_lay.insertWidget(self.chat_lay.count() - 1, u_bubble)
 
-        # Create streaming assistant bubble immediately
         self._turn_started = time.perf_counter()
         self._active_bubble = MessageBubble("assistant", "_Thinking…_", model=self.config.provider, mode=self._mode_key)
         self.chat_lay.insertWidget(self.chat_lay.count() - 1, self._active_bubble)
@@ -930,7 +798,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
             else summary
         )
         if not ok and not final_text.startswith("Error"):
-            final_text = f"**Stopped / Error:** {final_text or summary}"
+            final_text = f"**Stopped:** {final_text or summary}"
         if self._active_bubble:
             self._active_bubble.set_markdown(final_text or "Done.")
             self._active_bubble.finalize(elapsed_ms)
@@ -956,7 +824,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
     def show_system_notice(self, text: str) -> None:
         if not self.current_thread.messages:
             self._clear_canvas()
-        bubble = MessageBubble("assistant", f"**Notice:** {text}", model="Skydive", mode="system")
+        bubble = MessageBubble("assistant", text, model="Skydive", mode="system")
         self.chat_lay.insertWidget(self.chat_lay.count() - 1, bubble)
         self._scroll_to_bottom()
 
@@ -966,18 +834,28 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self.btn_send.setVisible(not running)
 
     def set_mic_active(self, active: bool) -> None:
-        self.btn_mic.setObjectName("MicActive" if active else "ChipBtn")
-        self.btn_mic.setText("● Listening…" if active else "● Talk")
+        self.btn_mic.setObjectName("CircleMicActive" if active else "CircleMic")
+        self.btn_mic.setIcon(make_icon("mic", "#FFFFFF" if active else "#A1A1AA", 17))
         self.btn_mic.style().unpolish(self.btn_mic)
         self.btn_mic.style().polish(self.btn_mic)
+        self._update_hint()
 
     def set_state(self, state: CompanionState, detail: str = "") -> None:
-        col = STATE_COLORS.get(state, "#FF7A2F")
-        self.dot_status.setStyleSheet(f"color: {col}; font-size: 13px;")
-        self.lbl_status.setText((detail or state.value.capitalize())[:36])
+        active = state not in (CompanionState.IDLE, CompanionState.DONE)
+        self.dot_status.setVisible(active)
+        self.lbl_status.setVisible(active)
+        if active:
+            col = STATE_COLORS.get(state, "#F97316")
+            self.dot_status.setStyleSheet(f"color: {col}; font-size: 9px; background: transparent;")
+            self.lbl_status.setText((detail or state.value.capitalize())[:46])
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Key_Escape and self._running:
             self._on_stop()
             return
         super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        event.accept()
+        if self._on_close is not None:
+            self._on_close()

@@ -2,15 +2,15 @@
 
 Evaluation order:
 1. Mode enforcement: Guide mode strictly denies every non-GUIDE_VERBS command.
-2. Hard deny rules: Destructive Ubuntu/Linux shell text (`rm -rf`, `sudo`, `mkfs`,
+2. Always-ask rules (a yes is needed even when confirmations are off): dangerous Ubuntu/Linux shell text (`rm -rf`, `sudo`, `mkfs`,
    `dd if=`, fork bomb, `curl|sh`, `wget|bash`, `chmod -R 777 /`, self-spawning
    `skydive` with safety disabled), after stripping invisible chars & shell line-continuations.
-3. Always-confirm rules:
-   - Close/quit combos (`Alt+F4`, `Ctrl+Q`, `Ctrl+W`, `Ctrl+F4`) — still ask even if
-     confirmations are turned off, to prevent losing unsaved work.
+3. Confirm rules (only when confirmations are on; when off, only 1 and 2 apply):
+   - Shell commands that change things, GitHub uploads, and keys sent to a terminal.
+   - Close/quit combos (`Alt+F4`, `Ctrl+Q`, `Ctrl+W`, `Ctrl+F4`).
    - Destructive / lock combos (`Shift+Delete`, `Super+L`, `Ctrl+Alt+Delete`).
    - Send combos (`Ctrl+Return`) and multi-line typed text (`\\n`).
-   - Password fields (always confirm, never fast-pathed).
+   - Password fields (never fast-pathed).
 4. Deterministic element/dialog risk floor: buttons/targets named Delete/Send/Pay/Submit/etc.
 5. Fast path: single-line typing/focus into ordinary safe text fields skips LLM decider.
 6. Decider risk assessment for all other mutating actions.
@@ -26,11 +26,12 @@ from ..commands import GUIDE_VERBS, MUTATING, Command
 from ..decide.base import Decider
 from ..decide.local import LocalDecider, find_risk_words, is_backs_out
 from ..types import Frame, Mode, UIElement
+from ..ubuntu.shell import is_read_only
 
 # Characters that act like Return/Enter when typed
 LINE_BREAKS = frozenset("\n\r\x03\x0b\x0c\x85\u2028\u2029")
 
-# Destructive Linux shell text patterns
+# Dangerous Linux shell text patterns
 _SHELL = r"(?:(?:ba|z|da|k|a|c|tc)?sh|fish)\b"
 _INTERP = r"(?:python[0-9.]*|perl[0-9.]*|ruby|node(?:js)?|php[0-9.]*)\b"
 _FETCH = r"\b(?:curl|wget)\b"
@@ -38,10 +39,11 @@ _REMOTE_SCRIPT = (
     rf"{_FETCH}[^\r\n]*?\|\s*(?:sudo\s+|env\s+\S+\s+|nohup\s+)?(?:/[\w./-]*)?(?:{_SHELL}|{_INTERP})"
     rf"|\b(?:{_SHELL}|{_INTERP}|eval|source)\b[^\r\n;|&]*?(?:\$\(|<\(|`)[^)`]*?{_FETCH}"
 )
-_LINUX_DENY = re.compile(
+_LINUX_DANGER = re.compile(
     r"("
     r"\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\brm\s+--no-preserve-root"
     r"|\bsudo\b|\bpkexec\b|\bdoas\b"
+    r"|\bsecret-tool\b|\bsecretstorage\b|\bkeyring_get\b|\baskpass\b"  # could read the saved password
     r"|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+if="
     r"|:\(\)\s*\{|\bchmod\s+-R\s+777\s+/|\bchown\s+-R\s+\S+\s+/"
     r"|\b(?:shutdown|poweroff|reboot|halt)\b|\bsystemctl\s+(?:poweroff|reboot|disable|stop)\b"
@@ -94,7 +96,7 @@ SAFE_NAV_COMBOS: list[frozenset[str]] = [
 _URL_QUERY_TEXT = re.compile(r"([?&](?:q|query|search|search_query|name)=)[^&\"\s]*", re.I)
 
 
-def normalize_for_deny(text: str) -> str:
+def normalize_shell_text(text: str) -> str:
     """Strip invisible unicode marks, shell backslash escapes in words, and line continuations."""
     s = "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
     s = re.sub(r"\\\r?\n", "", s)
@@ -104,14 +106,23 @@ def normalize_for_deny(text: str) -> str:
     return s
 
 
-def is_denied_text(text: str) -> str | None:
-    """Return deny reason if typed text contains dangerous Linux shell commands."""
-    for candidate in (text, normalize_for_deny(text)):
-        if m := _LINUX_DENY.search(candidate):
-            return f"blocked dangerous shell command ({m.group(0).strip()[:40]})"
+def danger_reason(text: str) -> str | None:
+    """Why this text always needs the user's yes, or None if it holds no dangerous shell command."""
+    for candidate in (text, normalize_shell_text(text)):
+        if m := _LINUX_DANGER.search(candidate):
+            found = m.group(0).strip()[:40]
+            if found.lower() in {"sudo", "pkexec", "doas"}:
+                return f"runs as administrator ({found})"
+            return f"dangerous shell command ({found})"
         if _SELF_SPAWN.search(candidate) and _CHECKS_OFF.search(candidate):
-            return "blocked launching another Skydive agent with safety checks disabled"
+            return "launches another Skydive agent with safety checks disabled"
     return None
+
+
+# "close the terminal" must not end every terminal and whatever is running in them
+_KILL_TERMINALS = re.compile(
+    r"\b(?:pkill|killall)\b[^;|&\n]*(?:terminal|konsole|kitty|alacritty|tilix|xterm|wezterm|terminator|ptyxis|ghostty)", re.I
+)
 
 
 @dataclass
@@ -119,7 +130,12 @@ class Verdict:
     decision: str  # "allow" | "confirm" | "deny"
     reason: str
     risk_score: float = 0.0
-    always_ask: bool = False  # True for close/quit combos even when confirmations=False
+    dangerous: bool = False  # only the user may approve this, never another program
+
+
+def _always_ask(reason: str) -> Verdict:
+    """Ask even when confirmations are off."""
+    return Verdict("confirm", reason, risk_score=1.0, dangerous=True)
 
 
 class SafetyGate:
@@ -147,6 +163,7 @@ class SafetyGate:
         focused_element: UIElement | None = None,
         frame: Frame | None = None,
         needs_label: bool = False,
+        in_terminal: bool = False,
     ) -> Verdict:
         # 1. Guide mode hard enforcement
         if mode == Mode.GUIDE and cmd.verb not in GUIDE_VERBS:
@@ -158,37 +175,51 @@ class SafetyGate:
 
         el = cmd.element() or target_element
 
-        # 2. Hard deny checks on typed text
+        # 2. Dangerous shell text always asks
         if cmd.verb in {"type", "el_type"}:
             text = str(cmd.args.get("text") or "")
-            if deny_reason := is_denied_text(text):
-                return Verdict("deny", deny_reason, risk_score=1.0)
-            if _SELF_SPAWN.search(text) or _SELF_SPAWN.search(normalize_for_deny(text)):
+            if danger := danger_reason(text):
+                return _always_ask(danger)
+            if _SELF_SPAWN.search(text) or _SELF_SPAWN.search(normalize_shell_text(text)):
                 return self._maybe_confirm("launching another Skydive instance", 0.9)
             # Multi-line text presses Return mid-stream (could send message / execute command)
             if any(ch in LINE_BREAKS for ch in text):
                 return self._maybe_confirm("typed text contains a newline/Return", 0.8)
 
-        # 3. Password fields always ask
+        if cmd.verb == "run":
+            text = str(cmd.args.get("text") or "")
+            if danger := danger_reason(text):
+                return _always_ask(danger)
+            if _KILL_TERMINALS.search(normalize_shell_text(text)):
+                return _always_ask("closes every terminal and whatever is running in them")
+            if is_read_only(text):
+                return Verdict("allow", "read-only command", risk_score=0.05)
+            return self._maybe_confirm("runs this command on your computer", 0.9)
+        if cmd.verb == "close":
+            return self._maybe_confirm("closes this window and whatever is running in it", 0.9)
+        if cmd.verb == "upload":
+            return self._maybe_confirm("uploads files to GitHub", 0.95)
+        # Text in a terminal is a command, and the terminal may be running something else (an AI session, ssh)
+        if in_terminal and cmd.verb in {"type", "el_type", "press"}:
+            return self._maybe_confirm("sends keys to an open terminal", 0.9)
+
+        # 3. Password fields
         active_el = el or (focused_element if cmd.verb in {"type", "press"} else None)
         if active_el is not None and active_el.is_password:
-            return self._maybe_confirm("action targets a password field", 0.95, always_ask=True)
+            return self._maybe_confirm("action targets a password field", 0.95)
 
         # 4. Keyboard combo rules
         if cmd.verb == "press":
             combo = frozenset(cmd.args.get("keys") or ())
             for close_c in CLOSE_COMBOS:
                 if close_c <= combo:
-                    return Verdict(
-                        "confirm",
-                        f"closes window/tab or quits app ({'+'.join(cmd.args['keys'])})",
-                        risk_score=0.9,
-                        always_ask=True,
+                    return self._maybe_confirm(
+                        f"closes window/tab or quits app ({'+'.join(cmd.args['keys'])})", 0.9
                     )
             for dang_c in DANGEROUS_COMBOS:
                 if dang_c <= combo:
                     return self._maybe_confirm(
-                        f"destructive or system shortcut ({'+'.join(cmd.args['keys'])})", 0.95, always_ask=True
+                        f"destructive or system shortcut ({'+'.join(cmd.args['keys'])})", 0.95
                     )
             for send_c in SEND_COMBOS:
                 if send_c <= combo:
@@ -251,7 +282,7 @@ class SafetyGate:
 
         return Verdict("allow", decision.reason or "safe", risk_score=effective_score)
 
-    def _maybe_confirm(self, reason: str, score: float, *, always_ask: bool = False) -> Verdict:
-        if always_ask or self.confirmations:
-            return Verdict("confirm", reason, risk_score=score, always_ask=always_ask)
+    def _maybe_confirm(self, reason: str, score: float) -> Verdict:
+        if self.confirmations:
+            return Verdict("confirm", reason, risk_score=score)
         return Verdict("allow", f"confirmations off ({reason})", risk_score=score)

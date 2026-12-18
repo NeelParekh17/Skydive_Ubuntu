@@ -8,8 +8,37 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from .shell import is_terminal, launch_env
+
+# Chromium-based browsers fill their accessibility tree with page content only when told on the command line
+_CHROMIUM_BINS = re.compile(
+    r"(?:^|/)(?:google-chrome(?:-stable|-beta)?|chrome|chromium(?:-browser)?|brave(?:-browser)?|"
+    r"microsoft-edge(?:-stable)?|vivaldi(?:-stable)?|opera)$"
+)
+A11Y_FLAG = "--force-renderer-accessibility"
+
+
+def with_a11y_flags(argv: list[str]) -> list[str]:
+    """`argv` with the accessibility switch its app needs on the command line, if any."""
+    if argv and _CHROMIUM_BINS.search(argv[0]) and A11Y_FLAG not in argv:
+        return [argv[0], A11Y_FLAG, *argv[1:]]
+    return argv
+
+
+def launch(argv: list[str], *, cwd: str | Path | None = None) -> None:
+    """Start an app detached from Skydive, with its accessibility tree switched on."""
+    subprocess.Popen(
+        with_a11y_flags(argv),
+        cwd=cwd,
+        env=launch_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 DESKTOP_DIRS = [
     Path.home() / ".local/share/applications",
@@ -30,6 +59,23 @@ USER_FOLDERS: dict[str, Path] = {
     "videos": Path.home() / "Videos",
 }
 
+# What people call an app -> its program or desktop id
+ALIASES: dict[str, str] = {
+    "files": "nautilus",
+    "file manager": "nautilus",
+    "terminal": "gnome-terminal",
+    "settings": "gnome-control-center",
+    "browser": "firefox",
+    "chrome": "google-chrome",
+    "vs code": "code",
+    "vscode": "code",
+    "text editor": "gnome-text-editor",
+    "calculator": "gnome-calculator",
+}
+
+_NEW_WINDOW = re.compile(r"^(?:an?\s+)?(?:new|another)\s+", re.I)
+_FOLDER_SUFFIX = re.compile(r"^(?:the\s+|my\s+)?(.+?)\s+(?:folder|directory)$", re.I)
+_TERMINAL_SUFFIX = re.compile(r"^(?:the\s+|my\s+)?(.+?)\s+terminal(?:\s+window)?$", re.I)
 _FIELD_CODES = re.compile(r"%[fFuUdDnNickvm]")
 
 
@@ -100,27 +146,17 @@ def scan_desktop_apps() -> list[DesktopApp]:
     return apps
 
 
-def resolve_desktop_app(query: str) -> DesktopApp | None:
-    """Resolve an app name like 'Firefox', 'Files', 'Terminal', or 'VS Code'."""
+def resolve_desktop_app(query: str, *, fuzzy: bool = True) -> DesktopApp | None:
+    """Resolve an app name like 'Firefox', 'Files', 'Terminal', or 'VS Code'.
+
+    Without `fuzzy`, only a full name, an alias or the first whole words of a name count.
+    """
     q = query.strip().lower()
     if not q:
         return None
     apps = scan_desktop_apps()
 
-    # Common Ubuntu friendly aliases
-    aliases = {
-        "files": "nautilus",
-        "file manager": "nautilus",
-        "terminal": "gnome-terminal",
-        "settings": "gnome-control-center",
-        "browser": "firefox",
-        "chrome": "google-chrome",
-        "vs code": "code",
-        "vscode": "code",
-        "text editor": "gnome-text-editor",
-        "calculator": "gnome-calculator",
-    }
-    alias_target = aliases.get(q, "")
+    alias_target = ALIASES.get(q, "")
 
     # 1. Exact Name or desktop_id match
     for app in apps:
@@ -131,7 +167,13 @@ def resolve_desktop_app(query: str) -> DesktopApp | None:
         for app in apps:
             if alias_target in app.desktop_id.lower() or alias_target in app.exec_cmd.lower():
                 return app
-    # 3. Prefix / substring match
+    # 3. Whole first words ("antigravity" -> "Antigravity IDE")
+    for app in apps:
+        if app.name.lower().startswith(q + " "):
+            return app
+    if not fuzzy:
+        return None
+    # 4. Prefix / substring match
     for app in apps:
         if app.name.lower().startswith(q) or app.desktop_id.lower().startswith(q):
             return app
@@ -256,18 +298,152 @@ def work_window(app: str = "") -> RunningWindow | None:
     return None
 
 
+def _active_xid_x11() -> int:
+    if not os.environ.get("DISPLAY"):
+        return 0
+    try:
+        from Xlib import X, display as xdisplay
+
+        d = xdisplay.Display()
+        try:
+            prop = d.screen().root.get_full_property(d.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+            return int(prop.value[0]) if prop and prop.value else 0
+        finally:
+            d.close()
+    except Exception:
+        return 0
+
+
+def list_override_popups() -> list[tuple[int, int, int, int, int]]:
+    """Return viewable X11 override-redirect popup windows (e.g. Qt QMenu, dropdowns, context menus).
+
+    Returns `(xid, x, y, width, height)` tuples, excluding Skydive's own overlay/pill windows and
+    tiny helper or full-screen compositor windows.
+    """
+    if not os.environ.get("DISPLAY"):
+        return []
+    try:
+        from Xlib import X, display as xdisplay
+
+        d = xdisplay.Display()
+        try:
+            scr = d.screen()
+            root = scr.root
+            sw, sh = int(scr.width_in_pixels), int(scr.height_in_pixels)
+            net_wm_pid = d.intern_atom("_NET_WM_PID")
+            own_pid = os.getpid()
+            popups: list[tuple[int, int, int, int, int]] = []
+            for win in root.query_tree().children:
+                try:
+                    attrs = win.get_attributes()
+                    if attrs.map_state != X.IsViewable or not attrs.override_redirect:
+                        continue
+                    geom = win.get_geometry()
+                    w, h = int(geom.width), int(geom.height)
+                    if w < 30 or h < 20 or (w >= sw - 2 and h >= sh - 2):
+                        continue
+                    pid_prop = win.get_full_property(net_wm_pid, X.AnyPropertyType)
+                    if pid_prop and pid_prop.value and int(pid_prop.value[0]) == own_pid:
+                        continue
+                    popups.append((int(win.id), int(geom.x), int(geom.y), w, h))
+                except Exception:
+                    continue
+            return popups
+        finally:
+            d.close()
+    except Exception:
+        return []
+
+
 def focus_window_x11(xid: int) -> bool:
     if shutil.which("xdotool"):
         try:
             res = subprocess.run(
-                ["xdotool", "windowactivate", "--sync", str(xid)],
+                ["xdotool", "windowactivate", str(xid)],
                 capture_output=True,
-                timeout=3,
+                timeout=2,
             )
         except subprocess.TimeoutExpired:
             return False
-        return res.returncode == 0
+        if res.returncode != 0:
+            return False
+        if not os.environ.get("DISPLAY"):
+            return True
+        # Poll briefly instead of `xdotool --sync`, which blocks for the full timeout when
+        # a modal child dialog prevents the window manager from activating its parent.
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            act = _active_xid_x11()
+            if act == xid or act == 0:
+                return True
+            time.sleep(0.05)
+        return _active_xid_x11() in (xid, 0)
     return False
+
+
+def open_terminal_in(folder: str, *, dry_run: bool = False) -> tuple[bool, str]:
+    """Open a new terminal window whose working directory is `folder` (a path or a loosely dictated name)."""
+    from .github import UploadError, find_folder
+
+    folder = m[1] if (m := _FOLDER_SUFFIX.match(folder.strip())) else folder
+    try:
+        path = USER_FOLDERS.get(folder.strip().lower()) or find_folder(folder, prefix=True)
+    except (UploadError, OSError) as exc:
+        return False, str(exc)
+    if dry_run:
+        return True, f"dry-run: would open a terminal in {path}"
+    if shutil.which("gnome-terminal"):
+        argv = ["gnome-terminal", "--window", f"--working-directory={path}"]
+    elif term := shutil.which("x-terminal-emulator"):
+        argv = [term]
+    else:
+        return False, "no terminal app found"
+    launch(argv, cwd=path)
+    return True, f"launched a terminal in {path}"
+
+
+def _open_folder(folder: Path, *, dry_run: bool) -> tuple[bool, str]:
+    if dry_run:
+        return True, f"dry-run: would open folder {folder}"
+    launch(["xdg-open", str(folder)])
+    return True, f"opened folder {folder}"
+
+
+def _open_in_app(app_name: str, place: str, *, dry_run: bool) -> tuple[bool, str]:
+    """Start an app on a folder or file, e.g. Antigravity on a project folder."""
+    from .github import UploadError, find_folder
+
+    app = resolve_desktop_app(app_name)
+    if app is None:
+        return False, f"no installed app matches '{app_name}'"
+    path = Path(place.strip()).expanduser()
+    if not (path.is_absolute() and path.is_file()):
+        name = m[1] if (m := _FOLDER_SUFFIX.match(place.strip())) else place
+        try:
+            path = USER_FOLDERS.get(name.strip().lower()) or find_folder(name, prefix=True)
+        except (UploadError, OSError) as exc:
+            return False, str(exc)
+    if dry_run:
+        return True, f"dry-run: would open {path} in {app.name}"
+    argv = [*shlex.split(app.exec_cmd), str(path)]
+    launch(argv)
+    return True, f"launched '{app.name}' in {path}"
+
+
+def _switch_to(win: RunningWindow, *, dry_run: bool) -> tuple[bool, str]:
+    from .windows import describe_window
+
+    if dry_run:
+        return True, f"dry-run: would switch to {describe_window(win)}"
+    if focus_window_x11(win.xid):
+        return True, f"switched to {describe_window(win)}"
+    active = next((w for w in list_running_windows() if w.active), None)
+    if active is not None and win.pid and active.pid == win.pid and active.xid != win.xid:
+        return False, (
+            f"could not bring {describe_window(win)} to the front because its open dialog "
+            f"{describe_window(active)} is blocking it; handle or close that dialog first"
+        )
+    return False, f"could not bring {describe_window(win)} to the front"
 
 
 def open_target(
@@ -277,10 +453,25 @@ def open_target(
     dry_run: bool = False,
     focus_existing: bool = True,
 ) -> tuple[bool, str]:
-    """Open an Ubuntu app, user folder, https:// URL (optionally in a named browser), or mailto: draft."""
+    """Open or switch to whatever `target` names: a link, window id, folder, open window or installed app.
+
+    Clear meanings are tried before loose ones, across all kinds: a folder called exactly "Personal
+    Projects" wins over a window whose title merely contains those words.
+    """
+    from .github import UploadError, find_folder
+    from .windows import APP, KIND_NAMED, ambiguous, find_windows, is_window_id, list_for_model
+
     raw = target.strip()
     if not raw:
         return False, "empty open target"
+    if browser.strip() and is_terminal(raw):
+        return open_terminal_in(browser, dry_run=dry_run)
+    if browser.strip() and not re.match(r"(?:https?://|mailto:)", raw, re.I):
+        return _open_in_app(raw, browser, dry_run=dry_run)
+    if m_new := _NEW_WINDOW.match(raw):
+        rest = raw[m_new.end() :]
+        if is_terminal(rest):
+            raw, focus_existing = rest, False
     low = raw.lower()
 
     # 1. URLs & mailto drafts
@@ -291,46 +482,66 @@ def open_target(
                 if dry_run:
                     return True, f"dry-run: would open {raw} in {b_app.name}"
                 argv = shlex.split(b_app.exec_cmd) + [raw]
-                subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                launch(argv)
                 return True, f"opened {raw} in {b_app.name}"
             if b_bin := shutil.which(browser.strip().lower()):
                 if dry_run:
                     return True, f"dry-run: would open {raw} in {browser}"
-                subprocess.Popen([b_bin, raw], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                launch([b_bin, raw])
                 return True, f"opened {raw} in {browser}"
         if dry_run:
             return True, f"dry-run: would open link {raw}"
         if not shutil.which("xdg-open"):
             return False, "xdg-open not installed"
-        subprocess.Popen(["xdg-open", raw], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        launch(["xdg-open", raw])
         return True, f"opened link {raw}"
 
-    # 2. User folders or existing paths
-    folder = USER_FOLDERS.get(low)
-    if folder is None and (raw.startswith(("/", "~")) and Path(raw).expanduser().exists()):
-        folder = Path(raw).expanduser()
-    if folder is not None and folder.exists():
-        if dry_run:
-            return True, f"dry-run: would open folder {folder}"
-        subprocess.Popen(
-            ["xdg-open", str(folder)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True, f"opened folder {folder}"
+    # 2. Window id from the list shown to the model
+    if is_window_id(raw):
+        if not focus_existing:
+            return False, "switching windows needs Drive mode"
+        wins, _ = find_windows(raw)
+        if not wins:
+            return False, f"no open window {raw}. Open windows: {'; '.join(list_for_model()[:12]) or 'none'}"
+        return _switch_to(wins[0], dry_run=dry_run)
 
-    # 3. Already running window (bring forward in Drive mode)
-    if focus_existing:
-        for win in list_running_windows():
-            if low == win.app_name.lower() or low in win.app_name.lower() or low in win.wm_class.lower():
-                if dry_run:
-                    return True, f"dry-run: would switch to running app '{win.app_name}'"
-                if focus_window_x11(win.xid):
-                    return True, f"switched to '{win.app_name}'"
+    # 3. Standard folders, paths, and anything the user called a folder
+    if (folder := USER_FOLDERS.get(low)) is not None and folder.exists():
+        return _open_folder(folder, dry_run=dry_run)
+    m_folder = _FOLDER_SUFFIX.match(raw)
+    if m_folder or raw.startswith(("/", "~")):
+        name = m_folder[1] if m_folder else raw
+        try:
+            return _open_folder(USER_FOLDERS.get(name.lower()) or find_folder(name, prefix=True), dry_run=dry_run)
+        except (UploadError, OSError) as exc:
+            if not Path(raw).expanduser().is_file():
+                return False, str(exc)
+            return _open_folder(Path(raw).expanduser(), dry_run=dry_run)
 
-    # 4. Installed .desktop application
-    app = resolve_desktop_app(raw)
+    # 4. A window that is clearly meant: its app, its full title, or "REA terminal"
+    wins, strength = find_windows(raw) if focus_existing else ([], 0)
+    if strength >= KIND_NAMED:
+        if len(wins) > 1 and strength < APP:
+            return False, ambiguous(raw, wins)
+        return _switch_to(wins[0], dry_run=dry_run)
+
+    # 5. An installed app by name; then "REA terminal" that is not open yet; then a folder by name
+    app = resolve_desktop_app(raw, fuzzy=False)
+    problem = ""
+    if app is None:
+        if (m_term := _TERMINAL_SUFFIX.match(raw)) and (res := open_terminal_in(m_term[1], dry_run=dry_run))[0]:
+            return res
+        try:
+            return _open_folder(find_folder(raw), dry_run=dry_run)
+        except (UploadError, OSError) as exc:
+            problem = str(exc) if "several" in str(exc) else ""
+
+    # 6. Loose matches: part of a window title, part of an app name
+    if app is None and wins:
+        if len(wins) > 1:
+            return False, ambiguous(raw, wins)
+        return _switch_to(wins[0], dry_run=dry_run)
+    app = app or resolve_desktop_app(raw)
     if app is not None:
         if dry_run:
             return True, f"dry-run: would launch app '{app.name}' ({app.desktop_id})"
@@ -340,16 +551,16 @@ def open_target(
                 term = shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")
                 if term:
                     argv = [term, "--"] + argv
-            subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            launch(argv)
             return True, f"launched '{app.name}'"
         except Exception as exc:
             return False, f"failed to launch '{app.name}': {exc}"
 
-    # 5. Direct executable on PATH
+    # 7. Direct executable on PATH
     if bin_path := shutil.which(low):
         if dry_run:
             return True, f"dry-run: would launch '{bin_path}'"
-        subprocess.Popen([bin_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        launch([bin_path])
         return True, f"launched '{raw}'"
 
-    return False, f"could not find Ubuntu app or folder matching '{raw}'"
+    return False, problem or f"could not find an app, folder or open window matching '{raw}'"

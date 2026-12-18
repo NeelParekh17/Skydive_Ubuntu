@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 KEYRING_SERVICE = "skydive-ubuntu"
+SUDO_KEY = "sudo-password"  # keyring entry, saved only if the user enters it in Settings
 
 VENDOR_KEY_ENVS: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
@@ -34,6 +35,7 @@ _SECRET_PATTERNS = [
     re.compile(r"\bsk-or-v1-[A-Za-z0-9_\-]{12,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
     re.compile(r"\bgsk_[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bsk_[A-Za-z0-9]{20,}\b"),
     re.compile(r"(?i)(authorization:\s*bearer\s+)[^\s\"']+"),
     re.compile(r"(?i)(x-api-key:\s*)[^\s\"']+"),
     re.compile(r"(?i)(x-goog-api-key:\s*)[^\s\"']+"),

@@ -31,6 +31,27 @@ from .qt_compat import (
 from .theme import DARK_QSS, STATE_COLORS
 
 
+EDGE_PX = 8
+ORB_MARGIN_PX = 30  # the orb with its glow
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(value, max(low, high)))
+
+
+def place_label(
+    x: float, y: float, w: float, h: float, area: tuple[float, float, float, float], flip_x: float | None = None
+) -> tuple[float, float]:
+    """Top-left corner for a label so that all of it is inside `area` (left, top, right, bottom).
+
+    If it does not fit to the right of its anchor, it goes to the left, ending at `flip_x`.
+    """
+    left, top, right, bottom = area
+    if flip_x is not None and x + w > right - EDGE_PX and flip_x - w >= left + EDGE_PX:
+        x = flip_x - w
+    return clamp(x, left + EDGE_PX, right - EDGE_PX - w), clamp(y, top + EDGE_PX, bottom - EDGE_PX - h)
+
+
 class CompanionOverlay(QtWidgets.QWidget):
     """Full-screen transparent click-through overlay for the animated Skydive Companion & Guide ink."""
 
@@ -66,7 +87,20 @@ class CompanionOverlay(QtWidgets.QWidget):
             return
         screen = app.primaryScreen()
         if screen is not None:
-            self.setGeometry(screen.geometry())
+            self.setGeometry(screen.virtualGeometry())  # all monitors
+
+    def _visible_area(self, x: float, y: float) -> tuple[float, float, float, float]:
+        """The usable part (without top bar and dock) of the monitor at or nearest to this point."""
+        best, best_dist = (0.0, 0.0, float(self.width()), float(self.height())), math.inf
+        for screen in QtWidgets.QApplication.screens():
+            g, a = screen.geometry(), screen.availableGeometry()
+            dist = math.hypot(
+                x - clamp(x, g.x(), g.x() + g.width() - 1), y - clamp(y, g.y(), g.y() + g.height() - 1)
+            )
+            if dist < best_dist:
+                best_dist = dist
+                best = (float(a.x()), float(a.y()), float(a.x() + a.width()), float(a.y() + a.height()))
+        return best
 
     def set_companion_state(self, state: CompanionState, detail: str = "") -> None:
         self._state = state
@@ -81,8 +115,9 @@ class CompanionOverlay(QtWidgets.QWidget):
         self._voice_level = max(0.0, min(1.0, float(level)))
 
     def move_companion(self, sx: int, sy: int, label: str = "") -> None:
-        self._target_x = float(sx)
-        self._target_y = float(sy)
+        left, top, right, bottom = self._visible_area(sx, sy)
+        self._target_x = clamp(sx, left + ORB_MARGIN_PX, right - ORB_MARGIN_PX)
+        self._target_y = clamp(sy, top + ORB_MARGIN_PX, bottom - ORB_MARGIN_PX)
         if label:
             self._label = label[:70]
         self._visible_companion = True
@@ -141,6 +176,8 @@ class CompanionOverlay(QtWidgets.QWidget):
     def paintEvent(self, _event) -> None:
         p = QtGui.QPainter(self)
         p.setRenderHint(Antialiasing, True)
+        origin = self.mapToGlobal(QtCore.QPoint(0, 0))  # everything below is in screen coordinates
+        p.translate(-origin.x(), -origin.y())
         now = time.time()
 
         # 1. Draw Guide & Markup Ink shapes
@@ -257,20 +294,32 @@ class CompanionOverlay(QtWidgets.QWidget):
             p.drawEllipse(QtCore.QPointF(self._cur_x, self._cur_y), 10, 10)
 
             badge = self._label or self._state.value.capitalize()
-            self._draw_pill_label(p, int(self._cur_x + 18), int(self._cur_y - 14), badge, accent, 0.95)
+            self._draw_pill_label(
+                p, int(self._cur_x + 18), int(self._cur_y - 14), badge, accent, 0.95, flip_x=int(self._cur_x - 18)
+            )
 
         p.end()
 
     def _draw_pill_label(
-        self, p: QtGui.QPainter, x: int, y: int, text: str, border_col: QtGui.QColor, alpha: float
+        self,
+        p: QtGui.QPainter,
+        x: int,
+        y: int,
+        text: str,
+        border_col: QtGui.QColor,
+        alpha: float,
+        flip_x: int | None = None,
     ) -> None:
         font = QtGui.QFont("Ubuntu", 10)
         font.setBold(True)
         p.setFont(font)
         fm = QtGui.QFontMetrics(font)
+        area = self._visible_area(x if flip_x is None else flip_x, y)
+        text = fm.elidedText(" ".join(text.split()), Qt.ElideRight, int((area[2] - area[0]) * 0.45))
         tw = fm.horizontalAdvance(text) if hasattr(fm, "horizontalAdvance") else fm.width(text)
         th = fm.height()
-        rect = QtCore.QRectF(x, y, tw + 18, th + 10)
+        w, h = tw + 18, th + 10
+        rect = QtCore.QRectF(*place_label(x, y, w, h, area, flip_x), w, h)
         bg = QtGui.QColor(18, 22, 32, int(230 * alpha))
         p.setPen(QtGui.QPen(border_col, 1.4))
         p.setBrush(bg)
@@ -310,7 +359,9 @@ class AnswerCardWindow(QtWidgets.QWidget):
         self.body = QtWidgets.QTextBrowser()
         self.body.setMinimumHeight(140)
         self.body.setMaximumHeight(340)
-        self.body.setStyleSheet("QTextBrowser { background: #0F1219; border: 1px solid #2A3244; border-radius: 10px; padding: 10px; }")
+        self.body.setStyleSheet(
+            "QTextBrowser { background: #111113; border: 1px solid #27272A; border-radius: 10px; padding: 10px; color: #E4E4E7; }"
+        )
         lay.addWidget(self.body)
         outer.addWidget(card)
 
@@ -346,7 +397,7 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         card = QtWidgets.QFrame()
         card.setObjectName("Card")
-        card.setStyleSheet("QFrame#Card { background: #1E1A16; border: 2px solid #F59E0B; border-radius: 14px; }")
+        card.setStyleSheet("QFrame#Card { background: #18181B; border: 1px solid #F59E0B; border-radius: 14px; }")
         lay = QtWidgets.QVBoxLayout(card)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(8)
@@ -357,12 +408,14 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
 
         self.lbl_cmd = QtWidgets.QLabel("")
         self.lbl_cmd.setWordWrap(True)
+        self.lbl_cmd.setTextFormat(QtCore.Qt.PlainText)  # show commands literally, never as HTML
         self.lbl_cmd.setStyleSheet("font-family: monospace; color: #FDE68A; font-size: 13px;")
         lay.addWidget(self.lbl_cmd)
 
         self.lbl_reason = QtWidgets.QLabel("")
         self.lbl_reason.setObjectName("Subtitle")
         self.lbl_reason.setWordWrap(True)
+        self.lbl_reason.setTextFormat(QtCore.Qt.PlainText)
         lay.addWidget(self.lbl_reason)
 
         self.progress = QtWidgets.QProgressBar()
@@ -406,6 +459,15 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    @property
+    def waiting(self) -> bool:
+        return self._callback is not None
+
+    def answer(self, approved: bool) -> None:
+        """A spoken yes or no."""
+        if self.waiting:
+            self._resolve(approved)
 
     def _tick(self) -> None:
         self._remaining -= 1

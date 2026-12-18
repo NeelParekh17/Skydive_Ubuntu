@@ -153,6 +153,8 @@ def is_local_vendor(vendor: str) -> bool:
     return vendor.lower() in KEYLESS_VENDORS
 
 
+
+
 @dataclass
 class Config:
     """User configuration for Skydive Ubuntu."""
@@ -162,17 +164,21 @@ class Config:
     stt: str = "local:base"
     stt_language: str = ""
     speak_replies: bool = False
-    tts_backend: str = "local"  # local (spd-say / espeak-ng) | openai | off
+    tts_backend: str = "kokoro"  # kokoro (on the GPU) | local (spd-say / espeak-ng) | off
+    tts_voice: str = "af_heart"  # Kokoro voice or blend, e.g. "af_heart" or "af_heart:0.75+hf_alpha:0.25"
+    tts_speed: float = 1.0
     default_mode: str = "background"
     allow_drive_mode: bool = False
-    confirmations: bool = True
+    confirmations: bool = False  # True = ask before risky actions; MCP and websocket clients are always checked
     max_width: int = 1280
     jpeg_quality: int = 75
-    max_turns: int = 8
-    max_seconds: float = 120.0
+    max_turns: int = 40
+    max_seconds: float = 300.0
     max_tokens: int = 700
     coordinate_space: str = "auto"  # auto | pixels | norm1000
     talk_shortcut: str = "ctrl+space"
+    hands_free: bool = False  # always listen on this computer for "Hey Skydive ..."
+    follow_up_seconds: int = 60  # after a voice task, take the next request without "Hey Skydive"; 0 = off
     tree_first: bool = True  # Use fast agent-desktop accessibility tree (no screenshot) when available
     private_mode: bool = False
     private_app: str = ""
@@ -250,6 +256,8 @@ class Config:
             f"stt_language = {q(self.stt_language)}",
             f"speak_replies = {b(self.speak_replies)}",
             f"tts_backend = {q(self.tts_backend)}",
+            f"tts_voice = {q(self.tts_voice)}",
+            f"tts_speed = {float(self.tts_speed):.2f}",
             f"default_mode = {q(self.default_mode)}",
             f"allow_drive_mode = {b(self.allow_drive_mode)}",
             f"confirmations = {b(self.confirmations)}",
@@ -260,6 +268,8 @@ class Config:
             f"max_tokens = {int(self.max_tokens)}",
             f"coordinate_space = {q(self.coordinate_space)}",
             f"talk_shortcut = {q(self.talk_shortcut)}",
+            f"hands_free = {b(self.hands_free)}",
+            f"follow_up_seconds = {int(self.follow_up_seconds)}",
             f"tree_first = {b(self.tree_first)}",
             f"private_mode = {b(self.private_mode)}",
             f"private_app = {q(self.private_app)}",
@@ -302,6 +312,8 @@ class Config:
             "stt_language",
             "speak_replies",
             "tts_backend",
+            "tts_voice",
+            "tts_speed",
             "default_mode",
             "allow_drive_mode",
             "confirmations",
@@ -312,6 +324,8 @@ class Config:
             "max_tokens",
             "coordinate_space",
             "talk_shortcut",
+            "hands_free",
+            "follow_up_seconds",
             "tree_first",
             "private_mode",
             "private_app",
@@ -355,4 +369,11 @@ class Config:
             cfg.stt = env_s
         if env_lang := os.environ.get("SKYDIVE_STT_LANGUAGE", "").strip():
             cfg.stt_language = env_lang
+        if env_tb := os.environ.get("SKYDIVE_TTS_BACKEND", "").strip():
+            cfg.tts_backend = env_tb
+        if env_tv := os.environ.get("SKYDIVE_TTS_VOICE", "").strip():
+            cfg.tts_voice = env_tv
+        cfg.tts_backend = str(cfg.tts_backend).strip().lower()
+        if cfg.tts_backend not in {"kokoro", "local", "off"}:
+            cfg.tts_backend = "kokoro"  # includes engines that no longer exist
         return cfg

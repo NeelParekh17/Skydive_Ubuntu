@@ -108,3 +108,12 @@ def test_question_mark_does_not_block_open():
 )
 def test_requests_needing_judgement_reach_the_planner(text):
     assert match_instant(text) is None
+
+
+def test_bare_keys_and_dictated_symbols():
+    assert match_instant("Backspace").keys == ("backspace",)
+    assert match_instant("hit enter").keys == ("return",)
+    assert match_instant("Now type slash exit").text == "/exit"
+    assert match_instant("type slash exit over this Claude Chat") is None  # not literal text: for the planner
+    assert match_instant("type hello in this box") is None
+    assert match_instant("type hello world").text == "hello world"
