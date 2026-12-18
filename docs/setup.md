@@ -43,12 +43,16 @@ Useful installer flags:
 - `./scripts/install.sh --wayland` — installs the GNOME Wayland extension and checks portal packages
 - `./scripts/install.sh --verify-sha256 <file> <hex>` — verifies an archive checksum
 
-### Option B — Build and install a local `.deb` package
+### Option B — `.deb` package
+
+Download it from the [latest release](https://github.com/NeelParekh17/Skydive_Ubuntu/releases/latest), or build it with `./scripts/build-deb.sh` (it is then in `dist/`). In the folder that holds it:
 
 ```bash
-./scripts/build-deb.sh
-sudo apt install ./dist/skydive-ubuntu_*.deb
+sudo apt install ./skydive-ubuntu_*_amd64.deb   # also upgrades an older version
+sudo apt remove skydive-ubuntu                  # removes the app; your settings in ~/.config/skydive stay
 ```
+
+The package keeps its Python environment in `/opt/skydive-ubuntu`, which only an administrator can change. GPU setup is therefore `sudo skydive setup gpu`, and it has to be run again after an upgrade.
 
 ## 3. Optional NVIDIA GPU Setup (CUDA 12)
 

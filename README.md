@@ -29,6 +29,14 @@ Similar projects: [Freefall](https://github.com/walidboulanouar/freefall) (macOS
 
 ### 1. Install (X11 or GNOME Wayland, CPU or NVIDIA GPU)
 
+**Ubuntu 24.04, easiest:** download the `.deb` from the [latest release](https://github.com/NeelParekh17/Skydive_Ubuntu/releases/latest), then in that folder run:
+
+```bash
+sudo apt install ./skydive-ubuntu_*_amd64.deb
+```
+
+Or from source:
+
 ```bash
 git clone https://github.com/NeelParekh17/Skydive_Ubuntu.git
 cd Skydive_Ubuntu

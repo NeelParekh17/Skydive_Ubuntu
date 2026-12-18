@@ -1,6 +1,6 @@
 {
   "name": "skydive-ubuntu",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Ubuntu Linux desktop vision, AT-SPI2/Wayland computer-use, and click-through overlay annotations via Skydive Ubuntu MCP.",
   "author": {
     "name": "Skydive Ubuntu Contributors"

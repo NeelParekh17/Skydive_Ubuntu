@@ -4,6 +4,12 @@ All notable changes to **Skydive Ubuntu** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+**Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.0_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.0_amd64.deb`. It downloads the Python packages it needs, so it takes a few minutes and needs internet.
+
+**Known limits:** loud talk nearby can hold a spoken request open for about 20 seconds, and a pause of a second or more ends the request early.
+
 ### Changed
 - **Gemini Helium is the default model** for new installs with a signed-in `agy` CLI (was Gemini 4 Hydrogen). Existing settings are kept.
 
@@ -22,7 +28,10 @@ All notable changes to **Skydive Ubuntu** are documented in this file.
 - **GUI Session Replay Timeline & Offline Practice Sandbox**: `ReplayDialog` with optional local frame recording (`record_frames = true`) and scrubbed JSON export, plus `PracticeSandboxWindow` (`skydive sandbox`) for zero-key safe testing.
 - **Setup, Benchmark, Packaging & Workflow tools**: `skydive setup gpu`, `skydive setup wayland`, `skydive doctor --json`, `skydive bench --json` (plus `--suite ubuntu20` and `--osworld <path>` OSWorld-format evaluator), `skydive workflows export/import`, starter workflow templates (`skydive workflows import <name>`), standalone `scripts/get-skydive.sh` bootstrapper, `scripts/build-deb.sh`, `scripts/build-release.sh` with CycloneDX 1.5 SBOM (`scripts/generate-sbom.py`), GitHub Actions CI + release build-provenance attestation, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
 
+- **More automatic checks**: every change is tested in a real GNOME Wayland session, the installer and the `.deb` are tried on a clean Ubuntu, and the code is scanned for leaked keys, vulnerable packages and security problems.
+
 ### Fixed
+- **`.deb` upgrade and removal**: installing a newer `.deb` now replaces the old code, and removing it also removes its Python environment.
 - **LibreOffice crash on Ubuntu 22.04**: `agent-desktop` crashes LibreOffice 7.3 when it reads its window. Skydive now ignores `agent-desktop` on Ubuntu older than 24.04 (and systems based on it) and uses its own AT-SPI reader there.
 - **GNOME Wayland fractional HiDPI & native Qt overlay click-through**: `PortalInput` now scales logical coordinates to PipeWire stream buffer coordinates (verified at `1.25×` and `1.509×`) and warms up fresh `RemoteDesktop` pointer seats; `CompanionOverlay` applies a 1×1 `QWindow` input mask on native Qt Wayland for true click-through.
 - **GNOME Wayland physical login hardening**: Fixed `PortalSession.close()` exit deadlock when a portal dialog is pending; prevented `ScreenCapturer.start_background()` from popping up unsolicited Wayland Screen Sharing dialogs at GUI launch; fixed `_xwayland_reachable()` to probe with `sys.executable`; fixed `"show numbers"` fallback to AT-SPI2 when `agent-desktop` returns `0×0` bounds on GTK4 Wayland; fixed `browser_bridge` so idle Chrome tabs never hijack focused non-browser desktop apps; and disclosed CLI `grounder` providers in `Config.hosted_services()`.
