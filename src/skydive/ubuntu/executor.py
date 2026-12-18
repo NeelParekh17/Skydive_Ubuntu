@@ -18,10 +18,13 @@ import subprocess
 import time
 from typing import Callable
 
+from .. import coding
 from ..commands import GUIDE_VERBS, NOTCH_UNIT, Command
 from ..instant import is_browser
+from ..safety.shield import PrivacyShield
 from ..safety.user_mouse import UserMouse
 from ..types import ElementTable, ExecResult, Frame, Mode, OverlayShape
+from . import shell_ext
 from .agent_desktop import AgentDesktopBridge
 from .apps import (
     RunningWindow,
@@ -34,8 +37,11 @@ from .apps import (
 )
 from .atspi import AtspiBridge
 from .capture import ScreenCapturer
-from .github import UploadError, execute_upload, plan_upload
+from .cdp import CdpBridge
+from .env import has_desktop, is_wayland
+from .github import UploadError, execute_upload, find_folder, plan_upload
 from .keys import combo_to_xdotool, to_x11_keysym_name
+from .portal import PortalInput, PortalUnavailable
 from .shell import ASKPASS_TITLE, is_terminal, needs_admin, run_shell
 from .windows import close_window, describe_window, find_one, is_app
 
@@ -166,6 +172,8 @@ class UbuntuExecutor:
         capturer: ScreenCapturer,
         atspi: AtspiBridge,
         agent_desktop: AgentDesktopBridge | None = None,
+        cdp: CdpBridge | None = None,
+        shield: PrivacyShield | None = None,
         fake: bool = False,
         on_overlay: Callable[[OverlayShape], None] | None = None,
         on_say: Callable[[str], None] | None = None,
@@ -174,11 +182,15 @@ class UbuntuExecutor:
         self.capturer = capturer
         self.atspi = atspi
         self.agent_desktop = agent_desktop or AgentDesktopBridge(fake=fake)
+        self.cdp = cdp
+        self.shield = shield
         self.fake = fake
         self.on_overlay = on_overlay
         self.on_say = on_say
         self.on_move_companion = on_move_companion
-        self._xtest = _XTestBackend() if not fake else None
+        self._xtest: _XTestBackend | PortalInput | None = None
+        if not fake:
+            self._xtest = PortalInput() if is_wayland() else _XTestBackend()
         self.held_keys: set[str] = set()
         self.held_buttons: set[str] = set()
         self.last_synthetic_ts: float = 0.0
@@ -278,6 +290,8 @@ class UbuntuExecutor:
         return False, "install xclip (X11) or wl-copy (Wayland) for image copy"
 
     def screen_size(self) -> tuple[int, int]:
+        if isinstance(self._xtest, PortalInput):
+            return self._xtest.screen_size()
         disp = getattr(self._xtest, "_display", None)
         if self._xtest and self._xtest.available and disp is not None:
             scr = disp.screen()
@@ -299,7 +313,7 @@ class UbuntuExecutor:
 
     def focus_work_window(self) -> bool:
         """Make sure real input reaches the app the model looked at, never Skydive's own window."""
-        if self.fake or not os.environ.get("DISPLAY"):
+        if self.fake or not has_desktop() or (is_wayland() and not shell_ext.available()):
             return True
         pinned, self._pinned_xid = self._pinned_xid, 0
         if pinned:
@@ -380,7 +394,7 @@ class UbuntuExecutor:
     def _open_in_same_tab(self, url: str, browser: str) -> tuple[bool, str] | None:
         """Load `url` in the browser's current tab via its address bar; None if no browser is open."""
         win = self._browser_window(browser)
-        if win is None or not shutil.which("xdotool"):
+        if win is None or not (shutil.which("xdotool") or isinstance(self._xtest, PortalInput)):
             return None
         focus_window_x11(win.xid)
         if not any(w.active and w.xid == win.xid for w in list_running_windows()):
@@ -398,18 +412,22 @@ class UbuntuExecutor:
     def _type_and_check(self, text: str) -> tuple[bool, str]:
         """Type a few characters, make sure they show up, then type the rest."""
         probe = text[:12]
-        if len(probe) < 4:
+        if len(probe) < 4 or (isinstance(self._xtest, PortalInput) and not text.isascii()):  # pasted in one go
             return self._type_text_drive(text)
         try:
-            idle_a = self.capturer.grab()
-            time.sleep(0.12)
             idle_b = self.capturer.grab()
+            for _ in range(5):  # a selection or focus ring from the command before may still be appearing
+                idle_a = idle_b
+                time.sleep(0.12)
+                idle_b = self.capturer.grab()
+                if self.capturer.still(idle_a, idle_b):
+                    break
         except Exception:
             return self._type_text_drive(text)
         ok, msg = self._type_text_drive(probe)
         if not ok:
             return ok, msg
-        for _ in range(4):
+        for _ in range(10):
             time.sleep(0.1)
             if self.capturer.text_appeared(idle_a, idle_b, self.capturer.grab()):
                 ok, msg = self._type_text_drive(text[len(probe) :])
@@ -421,7 +439,18 @@ class UbuntuExecutor:
 
     def _type_text_drive(self, text: str, *, delay_ms: int = 12) -> tuple[bool, str]:
         self._mark_synthetic()
-        if shutil.which("xdotool") and os.environ.get("DISPLAY"):
+        portal = self._xtest if isinstance(self._xtest, PortalInput) else None
+        if portal and not text.isascii():
+            # The portal can only press keys that the keyboard layout has, so other letters are pasted
+            if not shell_ext.lend_clipboard(text):
+                return False, "typing these letters on Wayland needs the GNOME extension: run `skydive setup wayland`"
+            time.sleep(0.15)
+            front = next((w for w in list_running_windows() if w.active), None)
+            in_terminal = front is not None and is_terminal(front.app_name)
+            ok, msg = self._press_combo_drive(["control", "shift", "v"] if in_terminal else ["control", "v"])
+            time.sleep(0.9)  # the clipboard must not be used again before it was given back
+            return (True, f"typed {len(text)} chars") if ok else (False, msg)
+        if portal or (shutil.which("xdotool") and os.environ.get("DISPLAY")):
             # Short chunks keep the synthetic-input timestamp fresh (so our own typing is not
             # mistaken for the user taking over) and let Stop / Esc x2 interrupt long text.
             for i in range(0, len(text), 12):
@@ -430,6 +459,10 @@ class UbuntuExecutor:
                 if i and (problem := self._wait_for_mouse()):
                     return False, f"typing was interrupted partway: {problem}"
                 self._mark_synthetic()
+                if portal:
+                    portal.type_text(text[i : i + 12], delay_ms=delay_ms)
+                    self._mark_synthetic()
+                    continue
                 res = subprocess.run(
                     ["xdotool", "type", "--delay", str(delay_ms), "--clearmodifiers", "--", text[i : i + 12]],
                     capture_output=True,
@@ -439,11 +472,8 @@ class UbuntuExecutor:
                 self._mark_synthetic()
                 if res.returncode != 0:
                     return False, res.stderr.strip() or "xdotool type failed"
-            return True, f"typed {len(text)} chars via xdotool"
-        if shutil.which("wtype") and os.environ.get("WAYLAND_DISPLAY"):
-            res = subprocess.run(["wtype", "--", text], capture_output=True, text=True, timeout=15)
-            return res.returncode == 0, "typed via wtype"
-        return False, "no typing backend available (install xdotool on X11 or wtype on Wayland)"
+            return True, f"typed {len(text)} chars"
+        return False, "no typing backend available (install xdotool)"
 
     def _press_combo_drive(self, keys: list[str]) -> tuple[bool, str]:
         self._mark_synthetic()
@@ -461,8 +491,8 @@ class UbuntuExecutor:
             for k in reversed(pressed):
                 self._xtest.key_up(k)
             if ok_all:
-                return True, f"pressed {'+'.join(keys)} via XTest"
-        if shutil.which("xdotool") and os.environ.get("DISPLAY"):
+                return True, f"pressed {'+'.join(keys)} "
+        if shutil.which("xdotool") and not is_wayland() and os.environ.get("DISPLAY"):
             res = subprocess.run(
                 ["xdotool", "key", "--clearmodifiers", combo_to_xdotool(keys)],
                 capture_output=True,
@@ -480,6 +510,19 @@ class UbuntuExecutor:
         frame: Frame,
         elements: ElementTable | None = None,
     ) -> ExecResult:
+        try:
+            return await self._execute(cmd, mode=mode, frame=frame, elements=elements)
+        except PortalUnavailable as exc:  # the user clicked "stop sharing", or said no
+            return ExecResult(False, error=str(exc))
+
+    async def _execute(
+        self,
+        cmd: Command,
+        *,
+        mode: Mode,
+        frame: Frame,
+        elements: ElementTable | None = None,
+    ) -> ExecResult:
         t0 = time.perf_counter()
         v = cmd.verb
         a = cmd.args
@@ -490,7 +533,9 @@ class UbuntuExecutor:
 
         # ---- Communication, memory, timing & Guide overlay shapes (work in all modes) ----
         if v == "wait":
-            await asyncio.sleep(a["ms"] / 1000.0)
+            until = time.monotonic() + a["ms"] / 1000.0
+            while (left := until - time.monotonic()) > 0 and not self.should_stop():
+                await asyncio.sleep(min(0.1, left))
             return ExecResult(True, summary=f"waited {a['ms']}ms", duration_ms=(time.perf_counter() - t0) * 1000)
 
         if v == "say":
@@ -610,8 +655,8 @@ class UbuntuExecutor:
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 
-        # ---- Background work: shell commands and GitHub uploads (no window needed) ----
-        if v in {"run", "upload"}:
+        # ---- Background work: shell commands, coding agents, and GitHub uploads (no window needed) ----
+        if v in {"run", "upload", "delegate"}:
             if self.fake:
                 return ExecResult(True, summary=f"[fake] {cmd.raw}")
             if v == "run":
@@ -627,6 +672,31 @@ class UbuntuExecutor:
                         # A long install or a slow password must not use up the task's time limit
                         self.waited_for_mouse_s += time.monotonic() - started
                     self.admin_running = False
+            elif v == "delegate":
+                agent_key = str(a["agent"])
+                if not coding.installed(agent_key):
+                    label, argv = coding.AGENTS[agent_key]
+                    return ExecResult(
+                        False,
+                        error=f"{label} (`{argv[0]}`) is not installed on PATH",
+                        duration_ms=(time.perf_counter() - t0) * 1000,
+                    )
+                try:
+                    folder = await asyncio.to_thread(find_folder, a["folder"], prefix=True)
+                except (UploadError, OSError) as exc:
+                    return ExecResult(
+                        False,
+                        error=f"folder not found: {exc}",
+                        duration_ms=(time.perf_counter() - t0) * 1000,
+                    )
+                shell_cmd = coding.shell_command(agent_key, a["text"], str(folder))
+                started = time.monotonic()
+                ok, msg = await run_shell(
+                    shell_cmd,
+                    should_stop=self.should_stop,
+                    timeout_s=coding.TIMEOUT_S,
+                )
+                self.waited_for_mouse_s += time.monotonic() - started
             else:
                 try:
                     plan = a.get("_plan") or await asyncio.to_thread(plan_upload, a["folder"], a["repo"])
@@ -654,7 +724,7 @@ class UbuntuExecutor:
             if same is not None:
                 ok, msg = same
             else:
-                live = mode == Mode.DRIVE and not self.fake and bool(os.environ.get("DISPLAY"))
+                live = mode == Mode.DRIVE and not self.fake and has_desktop()
                 known = {w.xid: w.title for w in list_running_windows()} if live else {}
                 ok, msg = open_target(
                     a["text"],
@@ -684,14 +754,22 @@ class UbuntuExecutor:
             ok, msg = self._copy_image_to_clipboard(frame, a["x"], a["y"], a["w"], a["h"])
             return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
 
-        # ---- Accessibility element commands (#N): agent-desktop or native AT-SPI2 ----
+        # ---- Accessibility element commands (#N): CDP, agent-desktop, or native AT-SPI2 ----
         if v in {"el_press", "el_type", "el_focus", "el_right_click", "el_double", "el_select"}:
             el = cmd.element()
             assert el is not None
+            if self.shield is not None and self.shield.enabled and not self.fake:
+                front_win = next((w for w in list_running_windows() if w.active), None)
+                if self.shield.protects(front_win) or self.shield.protects_name(el.app_name):
+                    return ExecResult(
+                        False,
+                        error="Privacy shield refused action while a protected app or password prompt is active",
+                        duration_ms=(time.perf_counter() - t0) * 1000,
+                    )
             if self._has_valid_bounds(el):
                 self._move_companion(*el.center, cmd.raw)
 
-            live_x11 = mode == Mode.DRIVE and not self.fake and bool(os.environ.get("DISPLAY"))
+            live_x11 = mode == Mode.DRIVE and not self.fake and has_desktop()
             before_wins = {w.xid for w in list_running_windows()} if live_x11 else set()
             before_popups = set(list_override_popups()) if live_x11 else set()
             before_thumb = None
@@ -717,6 +795,26 @@ class UbuntuExecutor:
 
             if v == "el_double":
                 err = "double-click requires Drive mode pointer coordinates"
+            elif el.ref_id.startswith("cdp:") and self.cdp is not None:
+                ok, err, stale = await self.cdp.perform(
+                    el,
+                    act_map[v],
+                    text=str(a.get("text") or ""),
+                    value=str(a.get("value") or ""),
+                )
+                backend_lbl = "CDP"
+            elif (
+                v == "el_type"
+                and self.atspi is not None
+                and el.ref_id
+                and "\n" not in el.value_preview
+                and el.value_preview.strip()
+                and (twin := await asyncio.to_thread(self.atspi.twin, el)) is not None
+                and twin.single_line
+            ):
+                # A form field that already holds something: agent-desktop would only insert into the old text
+                ok, err, stale = self.atspi.perform(twin, "type", text=str(a.get("text") or ""))
+                backend_lbl = "AT-SPI2"
             elif el.ref_id and self.agent_desktop.available:
                 if hasattr(self.agent_desktop, "perform_detailed"):
                     out = self.agent_desktop.perform_detailed(
@@ -735,6 +833,12 @@ class UbuntuExecutor:
                 else:
                     ok, err, stale = self.agent_desktop.perform(el, act_map[v], text=str(a.get("text") or ""))
                 backend_lbl = "agent-desktop"
+                if not (ok or stale or uncertain) and self.atspi and v in {"el_press", "el_focus", "el_right_click"}:
+                    # GTK 4 gives agent-desktop no positions, so it refuses some controls that can be used
+                    if (twin := await asyncio.to_thread(self.atspi.twin, el)) is not None:
+                        if v != "el_right_click" and {x.lower() for x in twin.actions} & {"click", "press", "activate", "toggle"}:
+                            ok, err, _ = self.atspi.perform(twin, act_map[v])
+                            backend_lbl = "AT-SPI2"
             elif v in {"el_press", "el_type", "el_focus"}:
                 ok, err, stale = self.atspi.perform(el, act_map[v], text=str(a.get("text") or ""))
                 backend_lbl = "AT-SPI2"
@@ -796,6 +900,9 @@ class UbuntuExecutor:
                 )
 
             # Drive mode fallback when semantic action was NOT delivered: use real bounds only (never (0, 0)!)
+            if not self._has_valid_bounds(el) and el.ref_id and self.atspi:
+                if (twin := await asyncio.to_thread(self.atspi.twin, el)) is not None and self._has_valid_bounds(twin):
+                    el.x, el.y, el.width, el.height = twin.x, twin.y, twin.width, twin.height
             if not self._has_valid_bounds(el):
                 return ExecResult(
                     False,
@@ -806,7 +913,7 @@ class UbuntuExecutor:
             if not (self._xtest and self._xtest.available):
                 return ExecResult(
                     False,
-                    error=err or "X11 XTest unavailable",
+                    error=err or "mouse and keyboard control is not available",
                     duration_ms=(time.perf_counter() - t0) * 1000,
                 )
             if problem := await asyncio.to_thread(self._wait_for_mouse):
@@ -829,6 +936,8 @@ class UbuntuExecutor:
                     await asyncio.sleep(0.05)
             self._mark_synthetic(pointer=True)
             if v == "el_type":
+                if el.role in {"incrementor", "spin button"}:  # a number field always holds an old number
+                    await asyncio.to_thread(self._press_combo_drive, ["control", "a"])
                 ok_t, msg_t = await asyncio.to_thread(self._type_text_drive, str(a.get("text") or ""))
                 return ExecResult(
                     ok_t,
@@ -887,6 +996,14 @@ class UbuntuExecutor:
 
         if v in INPUT_VERBS and (problem := await asyncio.to_thread(self._wait_for_mouse)):
             return ExecResult(False, error=problem)
+        if v != "release" and self.shield is not None and self.shield.enabled:
+            active_front = next((w for w in list_running_windows() if w.active), None)
+            if self.shield.protects(active_front):
+                return ExecResult(
+                    False,
+                    error=f"Privacy shield blocked '{v}' while protected window '{active_front.app_name}' is active",
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
         if v != "release" and not self.focus_work_window():
             return ExecResult(False, error="the app window is gone or could not be focused")
 
@@ -909,7 +1026,7 @@ class UbuntuExecutor:
         if not (self._xtest and self._xtest.available):
             return ExecResult(
                 False,
-                error="X11 XTest unavailable (on Wayland, switch to Ubuntu on Xorg or use AT-SPI Background mode).",
+                error="mouse and keyboard control is not available; run `skydive doctor`",
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 
@@ -922,6 +1039,20 @@ class UbuntuExecutor:
 
         if v == "click":
             sx, sy = frame.to_screen_coords(a["x"], a["y"])
+            if frame.jpeg and self.capturer is not None and not self.capturer.fake:
+                try:
+                    with self.capturer.clean():
+                        cur_img, cx, cy, cw, ch = self.capturer._capture_raw()
+                    if self.capturer.patch_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
+                        return ExecResult(
+                            False,
+                            error="target area changed on screen before click; look again",
+                            stale_target=True,
+                            needs_vision=True,
+                            duration_ms=(time.perf_counter() - t0) * 1000,
+                        )
+                except Exception:
+                    pass
             btn = a.get("button", "left")
             cnt = int(a.get("count", 1))
             self._move_companion(sx, sy, f"click {btn}")
@@ -940,6 +1071,20 @@ class UbuntuExecutor:
 
         if v == "double":
             sx, sy = frame.to_screen_coords(a["x"], a["y"])
+            if frame.jpeg and self.capturer is not None and not self.capturer.fake:
+                try:
+                    with self.capturer.clean():
+                        cur_img, cx, cy, cw, ch = self.capturer._capture_raw()
+                    if self.capturer.patch_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
+                        return ExecResult(
+                            False,
+                            error="target area changed on screen before double-click; look again",
+                            stale_target=True,
+                            needs_vision=True,
+                            duration_ms=(time.perf_counter() - t0) * 1000,
+                        )
+                except Exception:
+                    pass
             self._move_companion(sx, sy, "double click")
             self._xtest.move(sx, sy)
             for _ in range(2):

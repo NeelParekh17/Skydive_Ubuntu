@@ -1,7 +1,7 @@
 """Spoken replies (TTS), made on this computer.
 
-- `kokoro`: Kokoro-82M ONNX on the NVIDIA GPU (short lines take 0.04-0.17 s once warm), with 54 voices and
-  weighted blends. GPU only: if the GPU cannot be used, the line is not spoken and `on_error` says why.
+- `kokoro`: Kokoro-82M ONNX — runs on an NVIDIA GPU when available (~0.04-0.17 s once warm) and
+  falls back automatically to multi-threaded CPU (`CPUExecutionProvider`) on laptops without a GPU.
 - `local`: the plain system voice (`spd-say` / `espeak-ng`); used only when chosen in Settings.
 """
 
@@ -44,6 +44,7 @@ _ENGINE_CACHE: dict[tuple[str, str], tuple[Any, str]] = {}
 _ENGINE_LOCK = threading.Lock()
 _DOWNLOAD_LOCK = threading.Lock()
 _ACTIVE_DEVICE = ""
+_RETRY_CUDA_AT = 0.0
 
 _DEVANAGARI = re.compile(r"[\u0900-\u097f]")
 _LANG_PREFIX = {
@@ -60,10 +61,10 @@ def kokoro_dir() -> Path:
     return data_dir() / "kokoro"
 
 
-def _find_audio_player(rate: int) -> list[str] | None:
+def _find_audio_player(rate: int, sink: str = "") -> list[str] | None:
     if shutil.which("paplay"):
         return [
-            "paplay",
+            *(["paplay", f"--device={sink}"] if sink else ["paplay"]),
             "--raw",
             "--format=s16le",
             f"--rate={rate}",
@@ -110,13 +111,20 @@ def _download_file(url: str, dest: Path) -> None:
         raise
 
 
-def ensure_kokoro_models(directory: Path | None = None, *, download: bool = True) -> tuple[Path, Path]:
+def ensure_kokoro_models(
+    directory: Path | None = None,
+    *,
+    download: bool = True,
+    prefer_int8: bool = False,
+) -> tuple[Path, Path]:
     """Return `(model_path, voices_path)`, downloading v1.0 ONNX files on first use."""
     base = directory or kokoro_dir()
     voices = base / _KOKORO_VOICES_NAME
     model = base / _KOKORO_MODEL_NAME
     alt = base / _KOKORO_ALT_MODEL_NAME
 
+    if prefer_int8 and voices.is_file() and alt.is_file():
+        return alt, voices
     if voices.is_file() and model.is_file():
         return model, voices
     if voices.is_file() and alt.is_file():
@@ -124,11 +132,21 @@ def ensure_kokoro_models(directory: Path | None = None, *, download: bool = True
     if not download:
         raise FileNotFoundError(f"Kokoro ONNX model files not found in {base}")
 
+    want = alt if prefer_int8 else model
+    want_name = _KOKORO_ALT_MODEL_NAME if prefer_int8 else _KOKORO_MODEL_NAME
     with _DOWNLOAD_LOCK:
         if not voices.is_file():
             _download_file(f"{_KOKORO_RELEASE}/{_KOKORO_VOICES_NAME}", voices)
         if not model.is_file() and not alt.is_file():
-            _download_file(f"{_KOKORO_RELEASE}/{_KOKORO_MODEL_NAME}", model)
+            try:
+                _download_file(f"{_KOKORO_RELEASE}/{want_name}", want)
+            except Exception:
+                if want is alt:
+                    _download_file(f"{_KOKORO_RELEASE}/{_KOKORO_MODEL_NAME}", model)
+                else:
+                    raise
+    if prefer_int8 and alt.is_file():
+        return alt, voices
     return (model if model.is_file() else alt), voices
 
 
@@ -169,49 +187,67 @@ def _pick_lang(parts: list[tuple[str, float]], text: str) -> str:
 
 
 def kokoro_device() -> str:
-    """Return active Kokoro execution device ('cuda', or '' if not loaded)."""
+    """Return active Kokoro execution device ('cuda', 'cpu', or '' if not loaded)."""
     return _ACTIVE_DEVICE
 
 
 def _get_kokoro_engine(directory: Path | None = None, *, download: bool = True):
-    global _ACTIVE_DEVICE
-    model_path, voices_path = ensure_kokoro_models(directory, download=download)
+    global _ACTIVE_DEVICE, _RETRY_CUDA_AT
+    from .stt import _preload_nvidia_cuda_libs
+
+    _preload_nvidia_cuda_libs()
+    import onnxruntime as ort
+    from kokoro_onnx import Kokoro
+
+    if hasattr(ort, "set_default_logger_severity"):
+        ort.set_default_logger_severity(3)
+
+    has_cuda = "CUDAExecutionProvider" in ort.get_available_providers()
+    model_path, voices_path = ensure_kokoro_models(directory, download=download, prefer_int8=not has_cuda)
     key = (str(model_path), str(voices_path))
     with _ENGINE_LOCK:
         cached = _ENGINE_CACHE.get(key)
+        # The graphics card may only have been full when the model was loaded: try it again now and then
+        if cached is not None and has_cuda and cached[1] == "cpu" and time.monotonic() > _RETRY_CUDA_AT:
+            cached = None
         if cached is not None:
             _ACTIVE_DEVICE = cached[1]
             return cached[0]
-        from .stt import _preload_nvidia_cuda_libs
-
-        _preload_nvidia_cuda_libs()
-        import onnxruntime as ort
-        from kokoro_onnx import Kokoro
-
-        if hasattr(ort, "set_default_logger_severity"):
-            ort.set_default_logger_severity(3)
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = min(_CPU_THREADS, os.cpu_count() or 1)
         opts.log_severity_level = 3
 
-        # GPU only. A failure is not remembered, so a GPU that was busy is tried again next time.
-        if "CUDAExecutionProvider" not in ort.get_available_providers():
-            raise RuntimeError("no NVIDIA GPU support (onnxruntime-gpu) found")
-        cuda_opts = {"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}
-        sess = ort.InferenceSession(
-            str(model_path),
-            sess_options=opts,
-            # onnxruntime always lists the CPU too: it handles the few small steps that have no GPU version
-            providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
-        )
-        if "CUDAExecutionProvider" not in sess.get_providers():
-            raise RuntimeError("the GPU could not be used")
-        engine = Kokoro.from_session(sess, str(voices_path))
-        engine.create("Hi.", voice=DEFAULT_KOKORO_VOICE, speed=1.0, lang="en-us")
+        engine = None
+        device = "cpu"
+        if has_cuda:
+            try:
+                cuda_opts = {"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}
+                sess = ort.InferenceSession(
+                    str(model_path),
+                    sess_options=opts,
+                    providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
+                )
+                if "CUDAExecutionProvider" in sess.get_providers():
+                    cand = Kokoro.from_session(sess, str(voices_path))
+                    cand.create("Hi.", voice=DEFAULT_KOKORO_VOICE, speed=1.0, lang="en-us")
+                    engine = cand
+                    device = "cuda"
+            except Exception:
+                engine = None
 
-        _ACTIVE_DEVICE = "cuda"
-        _ENGINE_CACHE[key] = (engine, "cuda")
+        if engine is None:
+            sess = ort.InferenceSession(
+                str(model_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            engine = Kokoro.from_session(sess, str(voices_path))
+            device = "cpu"
+            _RETRY_CUDA_AT = time.monotonic() + 300
+
+        _ACTIVE_DEVICE = device
+        _ENGINE_CACHE[key] = (engine, device)
         return engine
 
 
@@ -287,6 +323,8 @@ class LocalSpeaker:
         self.speed = float(speed or 1.0)
         self.model_dir = model_dir
         self.on_error = on_error
+        self.text = ""  # what is being said, or was said last
+        self.sink = ""  # output whose sound the echo cancellation removes from the microphone
         self._last_error = ""
         self._proc: subprocess.Popen[bytes] | None = None
         self._synthesizing = False
@@ -313,6 +351,10 @@ class LocalSpeaker:
             self.speed = float(speed or 1.0)
 
     @property
+    def echo_cancelled(self) -> bool:
+        return bool(self.sink) and self.backend == "kokoro"
+
+    @property
     def speaking(self) -> bool:
         with self._lock:
             proc = self._proc
@@ -332,6 +374,7 @@ class LocalSpeaker:
             return
         self.stop()
         clean = " ".join(text.split())[:400]
+        self.text = clean
         if self.backend == "local":
             self._speak_system(clean)
         elif kokoro_available(self.model_dir):
@@ -367,7 +410,7 @@ class LocalSpeaker:
                 return
             self._last_error = ""
 
-            cmd = _find_audio_player(rate)
+            cmd = _find_audio_player(rate, self.sink)
             if not cmd or not pcm:
                 with self._lock:
                     if self._gen == gen:
@@ -437,7 +480,7 @@ class LocalSpeaker:
             self._used_spd_say = False
         if proc is not None and proc.poll() is None:
             try:
-                proc.terminate()
+                proc.kill()  # at once: nothing is worth finishing
             except Exception:
                 pass
         if cancel_spd and shutil.which("spd-say"):

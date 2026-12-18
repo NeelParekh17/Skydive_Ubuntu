@@ -5,7 +5,7 @@ Evaluation order:
 2. Always-ask rules (a yes is needed even when confirmations are off): dangerous Ubuntu/Linux shell text (`rm -rf`, `sudo`, `mkfs`,
    `dd if=`, fork bomb, `curl|sh`, `wget|bash`, `chmod -R 777 /`, self-spawning
    `skydive` with safety disabled), after stripping invisible chars & shell line-continuations.
-3. Confirm rules (only when confirmations are on; when off, only 1 and 2 apply):
+3. Confirm rules (only when confirmations are on, which is the default; when off, only 1 and 2 apply):
    - Shell commands that change things, GitHub uploads, and keys sent to a terminal.
    - Close/quit combos (`Alt+F4`, `Ctrl+Q`, `Ctrl+W`, `Ctrl+F4`).
    - Destructive / lock combos (`Shift+Delete`, `Super+L`, `Ctrl+Alt+Delete`).
@@ -56,6 +56,45 @@ _SELF_SPAWN = re.compile(
     r"(?:python[\d.]*\s+-m\s+skydive|\bskydive\b)\s+(?:run|serve|gui|mcp)\b",
     re.I,
 )
+# Tools that press keys and buttons themselves: through `run` they would go around mode, shield and confirmations
+_DESKTOP_TOOL = re.compile(
+    r"(?<![\w.-])(agent-desktop|xdotool|ydotool|dotool|wtype|org\.skydive[\w.]*|org\.gnome\.Mutter\.RemoteDesktop"
+    r"|org\.freedesktop\.portal\.RemoteDesktop)(?![\w-])"
+)
+# Commands that may name such a tool, because they only look it up, install it or print it
+_NAMES_ONLY = frozenset(
+    "apt apt-get apt-cache aptitude dpkg dpkg-query snap flatpak pip pip3 pipx uv npm cargo brew which whereis type man whatis"
+    " apropos info grep egrep fgrep rg cat less more head tail wc ls stat file echo printf git gh cd mkdir pgrep pkill killall ps"
+    " systemctl journalctl".split()
+)
+_RUNS_TEXT = re.compile(rf"(?:{_SHELL}|{_INTERP}|eval|source|\.)$")
+_PREFIX_WORD = re.compile(r"(?:sudo|env|if|then|do|else|while|until|!|\{|time|-\S*)$")
+
+
+def desktop_tool(text: str) -> str | None:
+    """The tool that this shell command would control the desktop with, or None.
+
+    Any mention counts, also inside quotes (`bash -c '...'`), unless every part that names the tool starts with a
+    command from _NAMES_ONLY. This stops a model that takes a shortcut. It is not a sandbox: a script written to a
+    file first can still do anything, which is why `run` asks the user.
+    """
+    plain = re.sub(r"[\"'\\]", "", normalize_shell_text(text))
+    if not (m := _DESKTOP_TOOL.search(plain)):
+        return None
+    runs_text = False
+    for part in re.split(r"[;&|\n()`]+", plain):
+        words = part.split()
+        while words and _PREFIX_WORD.match(words[0]):
+            words.pop(0)
+        if not words:
+            continue
+        looks_up = words[:2] in (["command", "-v"], ["command", "-V"])
+        if (found := _DESKTOP_TOOL.search(part)) and words[0] not in _NAMES_ONLY and not looks_up:
+            return found[1]
+        runs_text = runs_text or bool(_RUNS_TEXT.match(words[0].rsplit("/", 1)[-1]))
+    return m[1] if runs_text else None  # echo "xdotool ..." | bash
+
+
 _CHECKS_OFF = re.compile(r"(?:--no-confirm|--yes-live|--allow-all)", re.I)
 
 # Ubuntu keyboard combos
@@ -131,6 +170,9 @@ class Verdict:
     reason: str
     risk_score: float = 0.0
     dangerous: bool = False  # only the user may approve this, never another program
+    # What the question is about, so that it can be shown right there: x, y, width, height on screen, and a picture
+    anchor: tuple[int, int, int, int] | None = None
+    preview: bytes = b""
 
 
 def _always_ask(reason: str) -> Verdict:
@@ -188,6 +230,8 @@ class SafetyGate:
 
         if cmd.verb == "run":
             text = str(cmd.args.get("text") or "")
+            if tool := desktop_tool(text):
+                return Verdict("deny", f"run cannot control the desktop with {tool}: use click, type, press and #N commands", risk_score=0.9)
             if danger := danger_reason(text):
                 return _always_ask(danger)
             if _KILL_TERMINALS.search(normalize_shell_text(text)):
@@ -195,6 +239,10 @@ class SafetyGate:
             if is_read_only(text):
                 return Verdict("allow", "read-only command", risk_score=0.05)
             return self._maybe_confirm("runs this command on your computer", 0.9)
+        if cmd.verb == "delegate":
+            from ..coding import AGENTS
+
+            return _always_ask(f"lets {AGENTS[cmd.args['agent']][0]} change files in '{cmd.args['folder']}'")
         if cmd.verb == "close":
             return self._maybe_confirm("closes this window and whatever is running in it", 0.9)
         if cmd.verb == "upload":

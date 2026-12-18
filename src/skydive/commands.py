@@ -43,7 +43,7 @@ ELEMENT_VERBS = frozenset({"el_press", "el_type", "el_focus", "el_right_click", 
 SHOW_VERBS = frozenset({"point_at", "el_point"}) | DRAW_VERBS
 GUIDE_VERBS = frozenset({"say", "done", "note", "task", "wait", "inspect"}) | SHOW_VERBS
 MUTATING = (
-    frozenset({"click", "double", "drag", "type", "press", "hold", "scroll", "open", "close", "copy", "run", "upload"})
+    frozenset({"click", "double", "drag", "type", "press", "hold", "scroll", "open", "close", "copy", "run", "upload", "delegate"})
     | ELEMENT_VERBS
 )
 POINTER_VERBS = frozenset({"move", "click", "double", "drag", "scroll", "inspect"})
@@ -76,6 +76,7 @@ VERBS = (
             "copy",
             "run",
             "upload",
+            "delegate",
         }
     )
     | DRAW_VERBS
@@ -102,7 +103,7 @@ VERB_ALIASES: dict[str, str] = {
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_OPEN_CHARS = 240
-MAX_RUN_CHARS = 1_000
+MAX_RUN_CHARS = 4_000
 MAX_LABEL_CHARS = 160
 MAX_ANSWER_CHARS = 4_000
 MIN_COPY_PX = 8
@@ -483,6 +484,18 @@ def parse_line(
             return bad("label needs text")
         return Command("label", {"x": xy[0], "y": xy[1], "text": txt}, raw, index)
 
+    # delegate "claude" "what to do" in "project folder"
+    if verb == "delegate":
+        if verb_word[0].isupper():
+            return None  # prose
+        m_del = re.fullmatch(r'("[^"]+")\s+("(?:[^"\\]|\\.)+")\s+in\s+("[^"]+")', rest, re.S)
+        if not m_del:
+            return bad('delegate needs: delegate "claude" "what to do" in "folder"')
+        agent, prompt, folder = (unquote(g).strip() for g in m_del.groups())
+        if agent.lower() not in {"claude", "codex", "agy"}:
+            return bad("delegate works with claude, codex or agy")
+        return Command("delegate", {"agent": agent.lower(), "text": prompt, "folder": folder}, raw, index)
+
     # run "shell command" | upload "folder" to "github repo"
     if verb in {"run", "upload"}:
         if verb_word[0].isupper():
@@ -653,7 +666,8 @@ def parse_line(
         v = _nums(tokens, 1)
         if v is None or not (0 <= v[0] <= MAX_WAIT_MS):
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
-        return Command("wait", {"ms": v[0]}, raw, index)
+        # Nobody waits 2 ms: a model that writes `wait 2` means seconds
+        return Command("wait", {"ms": v[0] * 1000 if 0 < v[0] <= 10 else v[0]}, raw, index)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")
@@ -673,6 +687,15 @@ def parse_line(
     return None
 
 
+MAX_HELD_LINES = 80
+_OPENS_TEXT = re.compile(r'\s*(?:run|type(?:\s+#\d+)?|answer|delegate\s+"\w+")\s+"')
+_STARTS_COMMAND = re.compile(r'\s*([a-z]+)(?:\s+["#\dW]|\s*$)')
+
+
+def _open_quote(text: str) -> bool:
+    return len(re.findall(r'(?<!\\)(?:\\\\)*"', text)) % 2 == 1
+
+
 @dataclass
 class LineParser:
     """Feed streamed chunks; emit validated commands immediately on each newline."""
@@ -682,6 +705,7 @@ class LineParser:
     space: str = PIXELS
     elements: ElementTable | None = None
     buffer: str = ""
+    held: list[str] = field(default_factory=list)  # a quoted text that goes on over several lines
     count: int = 0
     in_fence: bool = False
     prose: list[str] = field(default_factory=list)
@@ -697,12 +721,41 @@ class LineParser:
         out: list[Parsed] = []
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
-            out.extend(self._line(line))
+            out.extend(self._gather(line))
         return out
 
     def flush(self) -> list[Parsed]:
         line, self.buffer = self.buffer, ""
-        return self._line(line) if line.strip() else []
+        out = self._gather(line) if line.strip() else []
+        return out + self._give_up()
+
+    def _gather(self, line: str) -> list[Parsed]:
+        """Models often write a script in `run "..."` with real line breaks instead of \\n: read it as one command."""
+        if not self.held:
+            if not (_OPENS_TEXT.match(line) and _open_quote(line)):
+                return self._line(line)
+            self.held = [line]
+            return []
+        if (m := _STARTS_COMMAND.match(line)) and m[1] in VERBS and len(self.held) == 1:
+            return self._give_up() + self._gather(line)  # the first line only lacked its closing quote
+        self.held.append(line)
+        text = "\n".join(self.held)
+        if _open_quote(text) or not text.rstrip().endswith('"'):
+            return self._give_up() if len(self.held) > MAX_HELD_LINES else []
+        self.held = []
+        tail = ""
+        if m := re.match(r'(\s*delegate\s+"\w+"\s+)"(.*)"(\s+in\s+"[^"\n]*")\s*$', text, re.S):
+            head, body, tail = m.groups()
+        else:
+            head, _, body = text.rstrip()[:-1].partition('"')
+        body = body.replace('\\"', '"')
+        if head.split()[0] != "run":  # in a script \\n belongs to the script; in text it is a line break
+            body = body.replace("\\n", "\n")
+        return self._line(head + quote(body) + tail)
+
+    def _give_up(self) -> list[Parsed]:
+        held, self.held = self.held, []
+        return [p for line in held for p in self._line(line)]
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()

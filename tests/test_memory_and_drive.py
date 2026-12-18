@@ -86,14 +86,14 @@ def _agent(script: list[str]) -> BrainAgent:
 
 @pytest.mark.asyncio
 async def test_done_is_not_believed_after_a_failed_action():
-    agent = _agent(['type "x"\ndone "Searched!"\n', 'done "FAILED: no address bar"\n'])
+    agent = _agent(['type "x"\ndone "Searched!"\n'] + ['done "FAILED: no address bar"\n'] * 2)
 
     async def broken(cmd, **_kw):
         return ExecResult(False, error="boom")
 
     agent.executor.execute = broken
     res = await agent.run("write x somewhere", mode=Mode.DRIVE)
-    assert not res.ok and res.turns == 2 and res.summary == "no address bar"
+    assert not res.ok and res.turns == 3 and res.summary == "no address bar"
     assert "FAILED: no address bar" in "\n".join(agent.memory.context_lines())
 
 

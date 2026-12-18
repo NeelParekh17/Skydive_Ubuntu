@@ -176,12 +176,39 @@ def test_old_elevenlabs_setting_becomes_the_gpu_voice(tmp_path):
     assert all("TTS" not in svc["role"] for svc in cfg.hosted_services())
 
 
-def test_voice_never_runs_on_the_cpu(tmp_path, monkeypatch):
+def test_voice_falls_back_to_cpu_when_no_gpu(tmp_path, monkeypatch):
+    import numpy as np
+
     ort = pytest.importorskip("onnxruntime")
-    pytest.importorskip("kokoro_onnx")
+    kokoro_mod = pytest.importorskip("kokoro_onnx")
     import skydive.audio.tts as tts_mod
 
-    monkeypatch.setattr(tts_mod, "ensure_kokoro_models", lambda *_a, **_kw: (tmp_path / "m", tmp_path / "v"))
+    seen: dict[str, object] = {}
+
+    class _FakeSession:
+        def __init__(self, path, sess_options=None, providers=None):
+            seen["providers"] = providers
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    class _FakeKokoro:
+        voices = type("V", (), {"files": ("af_heart",)})()
+
+        def get_voice_style(self, name):
+            return name
+
+        def create(self, text, voice, speed, lang):
+            return np.zeros(120, dtype=np.float32), 24000
+
+    tts_mod._ENGINE_CACHE.clear()
+    monkeypatch.setattr(tts_mod, "ensure_kokoro_models", lambda *_a, **_kw: (tmp_path / "m.onnx", tmp_path / "v.bin"))
     monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
-    with pytest.raises(RuntimeError, match="GPU"):
-        tts_mod.synthesize_kokoro_pcm("Hi")
+    monkeypatch.setattr(ort, "InferenceSession", _FakeSession)
+    monkeypatch.setattr(kokoro_mod.Kokoro, "from_session", staticmethod(lambda _s, _v: _FakeKokoro()))
+
+    pcm, rate = tts_mod.synthesize_kokoro_pcm("Hi")
+    assert rate == 24000 and len(pcm) == 240
+    assert tts_mod.kokoro_device() == "cpu"
+    assert seen["providers"] == ["CPUExecutionProvider"]
+    tts_mod._ENGINE_CACHE.clear()

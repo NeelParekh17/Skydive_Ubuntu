@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "workflows": [
+    {
+      "name": "GitHub Repo Upload",
+      "triggers": ["upload project to github", "publish folder to github", "github repo upload"],
+      "ask_if_missing": ["folder name", "repository name", "public or private"],
+      "defaults": {
+        "visibility": "private"
+      },
+      "steps": [
+        "Verify the target folder exists and check git status before uploading",
+        "Use Skydive upload command to push the folder to GitHub via git and gh",
+        "Report the created repository URL after confirmation completes"
+      ],
+      "notes": [
+        "Always require confirmation before pushing or creating a remote repository.",
+        "Never commit .env files, private keys, or credential dumps."
+      ]
+    }
+  ]
+}

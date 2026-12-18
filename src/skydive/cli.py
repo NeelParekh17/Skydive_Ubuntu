@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import json
 import shutil
+import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from . import APP_NAME, __version__
@@ -160,11 +163,184 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
-    cfg = _apply_common_overrides(Config.load(), args)
-    from .mcp.server import run_mcp_stdio
+    from .mcp.server import format_mcp_config, run_mcp_stdio
 
+    if getattr(args, "print_config", False):
+        print(format_mcp_config())
+        return 0
+    cfg = _apply_common_overrides(Config.load(), args)
     run_mcp_stdio(cfg, fake=bool(args.fake))
     return 0
+
+
+def _cmd_browser(args: argparse.Namespace) -> int:
+    from .ubuntu.cdp import launch_browser
+
+    ok, msg = launch_browser(port=int(args.port), url=str(args.url or ""))
+    print(msg, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
+
+
+def _cmd_sandbox(_args: argparse.Namespace) -> int:
+    from .gui.qt_compat import QtWidgets, exec_app
+    from .gui.sandbox import PracticeSandboxWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["skydive-sandbox"])
+    win = PracticeSandboxWindow()
+    win.show()
+    return exec_app(app)
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    suite_arg = str(getattr(args, "suite", "") or "").strip()
+    osworld_arg = str(getattr(args, "osworld", "") or "").strip()
+    if suite_arg or osworld_arg:
+        from .osworld_eval import DEFAULT_SUITE_PATH, run_suite
+
+        if args.fake:
+            print("--fake does nothing on the desktop, so no task of a suite could pass. Leave it out.", file=sys.stderr)
+            return 2
+        cfg = Config.load()
+        prov = str(getattr(args, "provider", "") or "").strip() or cfg.provider
+        suite_path = Path(osworld_arg) if osworld_arg else DEFAULT_SUITE_PATH
+        cats = {c.strip().lower() for c in str(getattr(args, "category", "") or "").split(",") if c.strip()} or None
+
+        def _prog(idx: int, total: int, r) -> None:
+            if not args.json:
+                tag = "PASS" if r.passed else "FAIL"
+                print(f"  [{idx:02d}/{total:02d}] [{tag}] {r.id} ({r.category}, {r.turns}t, {r.ms:.0f}ms) — {r.eval_detail[:80]}", flush=True)
+
+        rep = run_suite(
+            suite_path=suite_path,
+            provider_spec=prov,
+            categories=cats,
+            limit=int(getattr(args, "limit", 0) or 0),
+            progress_cb=_prog,
+        )
+        if args.json:
+            print(json.dumps(rep.to_dict(), indent=2))
+            return 0 if rep.passed == rep.total else 1
+        print(
+            f"\n{APP_NAME} — {rep.suite} ({rep.provider}): "
+            f"{rep.passed}/{rep.total} passed ({rep.pass_rate_pct}%), "
+            f"median {rep.median_ms:.0f} ms, median {rep.median_turns} turns"
+        )
+        for cat, stats in sorted(rep.by_category.items()):
+            print(f"  {cat:12s}: {stats['passed']}/{stats['total']} ({stats['pass_rate_pct']}%)")
+        return 0 if rep.passed == rep.total else 1
+
+    from .bench import run_benchmark
+
+    report = run_benchmark(fake=bool(args.fake))
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"{APP_NAME} v{__version__} — Ubuntu Benchmark ({report['session_type']})\n")
+    ic = report["instant_commands"]
+    pr = report["command_parser"]
+    sg = report["safety_gate"]
+    ps = report["privacy_and_stale_guard"]
+    ts = report["offline_task_suite"]
+    print(f"  Instant commands:  median {ic['median_ms']} ms, p95 {ic['p95_ms']} ms ({ic['matched']}/{ic['expected']})")
+    print(f"  Command parser:    median {pr['median_ms']} ms, p95 {pr['p95_ms']} ms ({pr['parsed']}/{pr['expected']})")
+    print(f"  SafetyGate:        median {sg['median_ms']} ms ({sg['passed']}/{sg['total']} assertions)")
+    print(f"  Privacy shield:    {ps['shield_ms']} ms (ok={ps['shield_ok']})")
+    print(f"  Check before click: {ps['stale_patch_ms']} ms (ok={ps['stale_patch_ok']})")
+    print(f"  Offline suite:     {ts['passed']}/{ts['total']} tasks passed")
+    if live := report.get("live_desktop"):
+        cap = live.get("capture")
+        ats = live.get("atspi")
+        if isinstance(cap, dict) and "median_ms" in cap:
+            print(f"  Live capture:      median {cap['median_ms']} ms, p95 {cap['p95_ms']} ms")
+        if isinstance(ats, dict) and "ms" in ats:
+            print(f"  Live AT-SPI2:      {ats['ms']} ms ({ats['elements']} elements)")
+    return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    target = args.setup_target
+    if target == "wayland":
+        import os
+
+        from .ubuntu import shell_ext
+        from .ubuntu.env import check_wayland_gstreamer, check_wayland_portal
+
+        ok_ext, msg_ext = shell_ext.install()
+        print(f"GNOME Shell extension: {'OK' if ok_ext else 'SKIP'} — {msg_ext}")
+        # GNOME keeps the screen-sharing permission under the app's launcher name
+        data_dirs = [os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")]
+        data_dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+        if not any((Path(d) / "applications/skydive-ubuntu.desktop").is_file() for d in data_dirs):
+            _cmd_install_desktop(argparse.Namespace(desktop=False, autostart=False))
+        portal_ok = check_wayland_portal()
+        gst_ok = check_wayland_gstreamer()
+        print(f"XDG Desktop Portal (ScreenCast/RemoteDesktop): {'OK' if portal_ok else 'MISSING'}")
+        print(f"GStreamer PipeWire bindings:                   {'OK' if gst_ok else 'MISSING'}")
+        missing: list[str] = []
+        if not gst_ok:
+            missing += ["python3-gi", "gir1.2-gstreamer-1.0", "gstreamer1.0-pipewire"]
+        if not portal_ok:
+            missing += ["xdg-desktop-portal", "xdg-desktop-portal-gnome"]
+        if missing:
+            print("\nInstall missing Wayland portal packages with:")
+            print("  sudo apt update && sudo apt install -y " + " ".join(missing))
+        else:
+            print("\nWayland portal stack is ready.")
+        return 0 if ok_ext or portal_ok else 1
+
+    if target == "gpu":
+        from .ubuntu.env import detect_nvidia_gpu
+
+        gpu = detect_nvidia_gpu()
+        if not gpu:
+            print(
+                "No NVIDIA GPU detected via `nvidia-smi`.\n"
+                "Skydive's offline voice (faster-whisper + Kokoro TTS) already works on CPU.\n"
+                "If you have an NVIDIA card, install the proprietary driver first (`sudo ubuntu-drivers install`) and reboot."
+            )
+            return 1
+        print(f"Detected NVIDIA GPU: {gpu}")
+        py = sys.executable
+        cu_pkgs = [
+            "nvidia-cublas-cu12",
+            "nvidia-cudnn-cu12",
+            "nvidia-cuda-runtime-cu12",
+            "nvidia-cufft-cu12",
+            "nvidia-curand-cu12",
+            "nvidia-cuda-nvrtc-cu12",
+            "nvidia-nvjitlink-cu12",
+        ]
+        if shutil.which("uv"):
+            cmds = [
+                ["uv", "pip", "install", "--python", py, *cu_pkgs],
+                ["uv", "pip", "uninstall", "--python", py, "onnxruntime"],
+                ["uv", "pip", "install", "--python", py, "onnxruntime-gpu==1.26.0"],
+            ]
+        else:
+            cmds = [
+                [py, "-m", "pip", "install", *cu_pkgs],
+                [py, "-m", "pip", "uninstall", "-y", "onnxruntime"],
+                [py, "-m", "pip", "install", "onnxruntime-gpu==1.26.0"],
+            ]
+        if args.dry_run:
+            print("Dry-run — would execute:")
+            for c in cmds:
+                print("  " + " ".join(c))
+            return 0
+        for c in cmds:
+            print("Running:", " ".join(c))
+            res = subprocess.run(c)
+            if res.returncode != 0 and "uninstall" not in c:
+                return res.returncode
+        print("\nVerifying CUDA support in ctranslate2 and onnxruntime…")
+        verify = (
+            "from skydive.audio.stt import _preload_nvidia_cuda_libs; _preload_nvidia_cuda_libs(); "
+            "import ctranslate2, onnxruntime as ort; "
+            "print('ctranslate2 CUDA devices:', ctranslate2.get_cuda_device_count()); "
+            "print('onnxruntime providers:   ', ort.get_available_providers())"
+        )
+        return subprocess.run([py, "-c", verify]).returncode
+    return 2
 
 
 async def _ping_model(spec: str, cfg: Config) -> tuple[bool, str]:
@@ -189,28 +365,84 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return "OK " if ok else "FIX"
 
     problems: list[str] = []
+    if not d.monitors and d.session_type != "wayland":
+        problems.append("No active display detected (ensure DISPLAY is set or run inside your Ubuntu desktop session).")
+    if d.session_type == "wayland":
+        if not d.wayland_portal_ok or not d.wayland_gstreamer_ok:
+            problems.append("Wayland ScreenCast/RemoteDesktop portal or GStreamer PipeWire bindings missing; run `skydive setup wayland`.")
+        if not d.gnome_extension_ok:
+            problems.append("Skydive GNOME Shell extension is not active (needed on Wayland for window IDs & global shortcuts); run `skydive setup wayland`.")
+
+    keys = list_available_keys()
+    vendor, _ = split_spec(cfg.provider)
+    if (
+        vendor not in ("fake", "agy", "antigravity", "chatgpt", "codex", "ollama", "lmstudio", "vllm", "openai-compatible")
+        and not cfg.api_key(vendor)
+    ):
+        problems.append(f"Selected planner `{cfg.provider}` needs a key: run `skydive key set {vendor}` or export its env var.")
+
+    ping_result: dict[str, object] | None = None
+    if args.ping or args.ping_spec:
+        spec = args.ping_spec or cfg.provider
+        ok_p, msg_p = asyncio.run(_ping_model(spec, cfg))
+        ping_result = {"spec": spec, "ok": ok_p, "detail": msg_p}
+        if not ok_p:
+            problems.append(f"Ping failed for {spec}: {msg_p}")
+
+    if getattr(args, "json", False):
+        payload = {
+            "version": __version__,
+            "diagnostics": asdict(d),
+            "config": {
+                "provider": cfg.provider,
+                "decider": cfg.decider,
+                "stt": cfg.stt,
+                "tts_backend": cfg.tts_backend,
+                "default_mode": cfg.default_mode,
+                "confirmations": cfg.confirmations,
+                "privacy_shield": cfg.privacy_shield,
+                "browser_bridge": cfg.browser_bridge,
+            },
+            "keys": sorted(keys.keys()),
+            "ping": ping_result,
+            "problems": problems,
+            "ready": len(problems) == 0,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
 
     print(f"{APP_NAME} v{__version__} — Ubuntu System Doctor\n")
     print(f"  OS:               {d.os_name}")
     print(f"  Desktop Session:  {d.session_type} ({d.desktop or 'unknown'})")
     print(f"  Display:          DISPLAY={d.display or '(unset)'} WAYLAND={d.wayland_display or '(unset)'}")
+    if d.nvidia_gpu:
+        print(f"  [OK ] NVIDIA GPU: {d.nvidia_gpu}")
     if d.monitors:
         mons = ", ".join(f"#{m.index} {m.width}x{m.height}+{m.left}+{m.top}" for m in d.monitors)
         print(f"  [OK ] Monitors:   {mons}")
+    elif d.session_type == "wayland":
+        print("  [OK ] Monitors:   managed via Wayland XDG ScreenCast portal")
     else:
         print("  [FIX] Monitors:   none detected")
-        problems.append("No active display detected (ensure DISPLAY is set or run inside your Ubuntu desktop session).")
 
-    print(f"  [{mark(d.xtest_ok or d.tools.get('xdotool', False))}] Input (X11): XTest={d.xtest_ok}, xdotool={d.tools.get('xdotool')}")
-    if d.session_type == "wayland" and not d.tools.get("wtype") and not d.tools.get("ydotool"):
-        problems.append("On Wayland, install `grim` and `wtype`/`ydotool` (or choose 'Ubuntu on Xorg' at login for full Drive + global hotkey support).")
+    if d.session_type == "wayland":
+        print(
+            f"  [{mark(d.wayland_portal_ok and d.wayland_gstreamer_ok)}] Wayland Portal: "
+            f"portal={d.wayland_portal_ok}, gstreamer-pipewire={d.wayland_gstreamer_ok}"
+        )
+        print(
+            f"  [{mark(d.gnome_extension_ok)}] GNOME Ext:   "
+            f"active={d.gnome_extension_ok} (window list, focus/close, {cfg.talk_shortcut} & Ctrl+Shift+Esc)"
+        )
+    else:
+        print(f"  [{mark(d.xtest_ok or d.tools.get('xdotool', False))}] Input (X11): XTest={d.xtest_ok}, xdotool={d.tools.get('xdotool')}")
+        print(f"  [{mark(d.xrecord_ok)}] Global Keys: XRecord={d.xrecord_ok} ({cfg.talk_shortcut} push-to-talk & Esc x2)")
 
-    print(f"  [{mark(d.xrecord_ok)}] Global Keys: XRecord={d.xrecord_ok} (Ctrl+Space push-to-talk & Esc x2)")
     print(f"  [{mark(d.atspi_ok)}] AT-SPI2:     available={d.atspi_ok} ({d.atspi_apps} desktop apps)")
     print(f"  [{mark(bool(d.mic_sources))}] Microphone:  {len(d.mic_sources)} input source(s) (parecord={d.tools.get('parecord')})")
     print(
         f"  [{mark(d.kokoro_ok or d.tools.get('spd-say', False) or d.tools.get('espeak-ng', False))}] Local TTS:   "
-        f"kokoro-onnx={d.kokoro_ok}, spd-say={d.tools.get('spd-say')}, espeak-ng={d.tools.get('espeak-ng')}"
+        f"kokoro-onnx={d.kokoro_ok} (GPU or CPU), spd-say={d.tools.get('spd-say')}, espeak-ng={d.tools.get('espeak-ng')}"
     )
     print(f"  [{mark(d.keyring_ok)}] Keyring:     GNOME SecretService={d.keyring_ok}")
     print(f"  [{mark(bool(d.qt_backend))}] Desktop GUI: {d.qt_backend or 'not installed'} (GNOME tray ext={d.tray_extension_ok})")
@@ -220,31 +452,22 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"  Configured decider: {cfg.decider}")
     print(f"  Configured STT:     {cfg.stt}")
     print(f"  Configured TTS:     {cfg.tts_backend} (voice={cfg.tts_voice}, speed={cfg.tts_speed:.2f}x, enabled={cfg.speak_replies})")
-    keys = list_available_keys()
     if keys:
         for k, src in sorted(keys.items()):
             print(f"  [OK ] Key {k:<12} ({src})")
     else:
-        print("  [INF] No cloud API keys detected yet (Ollama local & fake:demo work with no key).")
+        print("  [INF] No cloud API keys detected yet (agy, chatgpt/codex CLI, Ollama local & fake:demo work with no key).")
 
-    vendor, _ = split_spec(cfg.provider)
-    if vendor not in ("fake", "agy", "antigravity", "ollama", "lmstudio", "vllm", "openai-compatible") and not cfg.api_key(vendor):
-        problems.append(f"Selected planner `{cfg.provider}` needs a key: run `skydive key set {vendor}` or export its env var.")
-
-    if args.ping or args.ping_spec:
-        spec = args.ping_spec or cfg.provider
-        print(f"\nPinging model `{spec}`…")
-        ok, msg = asyncio.run(_ping_model(spec, cfg))
-        print(f"  [{'OK ' if ok else 'ERR'}] {spec}: {msg}")
-        if not ok:
-            problems.append(f"Ping failed for {spec}: {msg}")
+    if ping_result is not None:
+        print(f"\nPinging model `{ping_result['spec']}`…")
+        print(f"  [{'OK ' if ping_result['ok'] else 'ERR'}] {ping_result['spec']}: {ping_result['detail']}")
 
     if problems:
         print("\nWhat to fix:")
         for i, p in enumerate(problems, start=1):
             print(f"  {i}. {p}")
     else:
-        print("\nEverything looks ready! Launch the app with `skydive gui` or try `skydive demo`.")
+        print("\nEverything looks ready! Launch the app with `skydive gui` or try `skydive sandbox`.")
     return 0
 
 
@@ -334,6 +557,30 @@ def _cmd_workflows(args: argparse.Namespace) -> int:
     if action == "clear":
         store.clear()
         print("Cleared all saved workflows.")
+        return 0
+    if action == "export":
+        if not args.name:
+            print("Usage: skydive workflows export <output.json> [--workflow <name>]", file=sys.stderr)
+            return 2
+        count = store.export_to(Path(args.name), name=str(getattr(args, "workflow", "") or ""))
+        if count == 0:
+            print("No matching workflows to export.", file=sys.stderr)
+            return 1
+        print(f"Exported {count} workflow(s) to {args.name}.")
+        return 0
+    if action == "import":
+        if not args.name:
+            print("Usage: skydive workflows import <input.json or the name of a starter workflow>", file=sys.stderr)
+            return 2
+        src = Path(args.name)
+        starters = Path(__file__).parent / "starter_workflows"
+        if not src.is_file() and (starters / f"{src.name}.json").is_file():
+            src = starters / f"{src.name}.json"
+        if not src.is_file():
+            print(f"File not found: {src}", file=sys.stderr)
+            return 1
+        count = store.import_from(src)
+        print(f"Imported {count} workflow(s) from {src}.")
         return 0
     return 0
 
@@ -477,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--live", action="store_true", help="Shortcut for --mode drive")
     p_run.add_argument("--dry-run", action="store_true", help="Preview only; inject nothing (default)")
     p_run.add_argument("--yes", action="store_true", help="Accept disclosure / drive prompt non-interactively")
-    p_run.add_argument("--no-confirm", action="store_true", help="Only ask before dangerous commands such as sudo (the default unless confirmations = true)")
+    p_run.add_argument("--no-confirm", action="store_true", help="Skip confirmation for ordinary risky actions (dangerous commands such as sudo/rm -rf still ask)")
     p_run.add_argument("--fake", action="store_true", help="Simulate screen capture & input")
     p_run.set_defaults(func=_cmd_run)
 
@@ -492,11 +739,40 @@ def build_parser() -> argparse.ArgumentParser:
     # mcp
     p_mcp = sub.add_parser("mcp", help="Run MCP server over stdio for Claude Code / Codex / Cursor")
     add_model_flags(p_mcp)
+    p_mcp.add_argument("--print-config", action="store_true", help="Print ready-to-paste Claude Code / Cursor / Codex MCP config and exit")
     p_mcp.add_argument("--fake", action="store_true")
     p_mcp.set_defaults(func=_cmd_mcp)
 
+    # setup
+    p_setup = sub.add_parser("setup", help="Configure optional Ubuntu components (wayland, gpu)")
+    p_setup.add_argument("setup_target", choices=["wayland", "gpu"])
+    p_setup.add_argument("--dry-run", action="store_true", help="Print actions without installing packages")
+    p_setup.set_defaults(func=_cmd_setup)
+
+    # browser
+    p_br = sub.add_parser("browser", help="Launch an isolated Chromium/Chrome window for opt-in CDP control")
+    p_br.add_argument("--port", type=int, default=9222)
+    p_br.add_argument("--url", default="")
+    p_br.set_defaults(func=_cmd_browser)
+
+    # sandbox
+    p_sb = sub.add_parser("sandbox", help="Open the zero-key Offline Practice Sandbox window")
+    p_sb.set_defaults(func=_cmd_sandbox)
+
+    # bench
+    p_bn = sub.add_parser("bench", help="Run reproducible local Ubuntu latency, safety, and OSWorld-format benchmarks")
+    p_bn.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_bn.add_argument("--fake", action="store_true", help="Skip live screen capture and AT-SPI2 probes")
+    p_bn.add_argument("--suite", choices=["ubuntu20"], default="", help="Run the fixed 20-task live Ubuntu desktop suite")
+    p_bn.add_argument("--osworld", default="", help="Run external OSWorld JSON task file or directory")
+    p_bn.add_argument("--provider", default="", help="Provider vendor:model override for live suite evaluation")
+    p_bn.add_argument("--category", default="", help="Comma-separated category filter (os,chrome,desktop,workflows,safety)")
+    p_bn.add_argument("--limit", type=int, default=0, help="Run only the first N tasks")
+    p_bn.set_defaults(func=_cmd_bench)
+
     # doctor
-    p_doc = sub.add_parser("doctor", help="Check Ubuntu display, input, AT-SPI2, audio, keyring, and models")
+    p_doc = sub.add_parser("doctor", help="Check Ubuntu display, Wayland/X11 input, AT-SPI2, audio, keyring, and models")
+    p_doc.add_argument("--json", action="store_true", help="Emit structured JSON diagnostics report")
     p_doc.add_argument("--ping", action="store_true", help="Send a tiny test prompt to the configured model")
     p_doc.add_argument("--ping-spec", help="Test a specific vendor:model spec")
     p_doc.set_defaults(func=_cmd_doctor)
@@ -514,8 +790,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # workflows
     p_wf = sub.add_parser("workflows", help="Manage saved reusable multi-step workflows")
-    p_wf.add_argument("wf_action", nargs="?", choices=["list", "show", "remove", "clear"], default="list")
-    p_wf.add_argument("name", nargs="?")
+    p_wf.add_argument("wf_action", nargs="?", choices=["list", "show", "remove", "clear", "export", "import"], default="list")
+    p_wf.add_argument("name", nargs="?", help="Workflow name (for show/remove) or JSON path (for export/import)")
+    p_wf.add_argument("--workflow", default="", help="Optional workflow name when exporting a single workflow")
     p_wf.set_defaults(func=_cmd_workflows)
 
     # replay

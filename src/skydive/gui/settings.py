@@ -227,7 +227,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.cmb_tts_backend = QtWidgets.QComboBox()
         for val, label in (
-            ("kokoro", "Kokoro (natural voice, on your GPU)"),
+            ("kokoro", "Kokoro (natural voice — GPU or CPU)"),
             ("local", "System (spd-say / espeak-ng)"),
             ("off", "Off"),
         ):
@@ -244,11 +244,35 @@ class SettingsDialog(QtWidgets.QDialog):
         self.spn_tts_speed.setValue(max(0.7, min(1.5, float(self.config.tts_speed or 1.0))))
         form.addRow("Voice Speed", self.spn_tts_speed)
 
+        self.txt_shield_apps = QtWidgets.QLineEdit(self.config.shield_apps)
+        self.txt_shield_apps.setPlaceholderText("Extra apps or titles to mask (comma-separated)")
+        form.addRow("Privacy Mask", self.txt_shield_apps)
+
+        self.txt_grounder = QtWidgets.QLineEdit(self.config.grounder)
+        self.txt_grounder.setPlaceholderText("Optional click grounder (vendor:model)")
+        form.addRow("Click Grounder", self.txt_grounder)
+
         lay.addLayout(form)
 
         self.chk_tree_first = QtWidgets.QCheckBox("Fast Tree (accessibility tree before screenshots)")
         self.chk_tree_first.setChecked(bool(self.config.tree_first))
         lay.addWidget(self.chk_tree_first)
+
+        self.chk_privacy_shield = QtWidgets.QCheckBox("Privacy Shield (hide password managers && auth prompts)")
+        self.chk_privacy_shield.setChecked(bool(self.config.privacy_shield))
+        lay.addWidget(self.chk_privacy_shield)
+
+        self.chk_barge_in = QtWidgets.QCheckBox("Voice Barge-In (interrupt speech; uses echo cancellation)")
+        self.chk_barge_in.setChecked(bool(self.config.barge_in))
+        lay.addWidget(self.chk_barge_in)
+
+        self.chk_browser_bridge = QtWidgets.QCheckBox("Browser CDP Bridge (use `skydive browser` DOM controls)")
+        self.chk_browser_bridge.setChecked(bool(self.config.browser_bridge))
+        lay.addWidget(self.chk_browser_bridge)
+
+        self.chk_record_frames = QtWidgets.QCheckBox("Save local screenshots for Session Replay")
+        self.chk_record_frames.setChecked(bool(self.config.record_frames))
+        lay.addWidget(self.chk_record_frames)
 
         # Compact system check button
         btn_diag = QtWidgets.QPushButton("System Diagnostics…")
@@ -354,12 +378,19 @@ class SettingsDialog(QtWidgets.QDialog):
         def ok(b: bool) -> str:
             return "OK" if b else "Missing"
 
+        from ..ubuntu import shell_ext
+
         lines = [
             f"OS: {d.os_name}",
             f"Session: {d.session_type} ({d.desktop})",
             f"Monitors: {len(d.monitors)} " + (", ".join(f"{m.width}x{m.height}" for m in d.monitors) if d.monitors else ""),
             f"Qt: {d.qt_backend}",
-            f"XTest: {ok(d.xtest_ok)}  |  XRecord: {ok(d.xrecord_ok)}  |  xdotool: {ok(d.tools.get('xdotool', False))}",
+        ]
+        if d.session_type == "wayland":
+            lines.append(f"GNOME Extension: {ok(shell_ext.available(recheck=True))}  |  Wayland Portal: via XDG ScreenCast/RemoteDesktop")
+        else:
+            lines.append(f"XTest: {ok(d.xtest_ok)}  |  XRecord: {ok(d.xrecord_ok)}  |  xdotool: {ok(d.tools.get('xdotool', False))}")
+        lines += [
             f"AT-SPI2: {ok(d.atspi_ok)} ({d.atspi_apps} apps)",
             f"Mic: {ok(bool(d.mic_sources))} ({len(d.mic_sources)})  |  TTS: Kokoro={ok(d.kokoro_ok)}, System={ok(d.tools.get('spd-say', False) or d.tools.get('espeak-ng', False))}",
             f"Keyring: {ok(d.keyring_ok)}  |  Tray: {ok(d.tray_extension_ok)}",
@@ -423,5 +454,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self.config.tts_speed = float(self.spn_tts_speed.value())
         self.config.confirmations = bool(self.chk_confirm.isChecked())
         self.config.tree_first = bool(self.chk_tree_first.isChecked())
+        self.config.privacy_shield = bool(self.chk_privacy_shield.isChecked())
+        self.config.shield_apps = self.txt_shield_apps.text().strip()
+        self.config.barge_in = bool(self.chk_barge_in.isChecked())
+        self.config.browser_bridge = bool(self.chk_browser_bridge.isChecked())
+        self.config.grounder = self.txt_grounder.text().strip()
+        self.config.record_frames = bool(self.chk_record_frames.isChecked())
         self.config.save()
         self.accept()

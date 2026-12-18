@@ -19,7 +19,7 @@ type "text"               (types into focused field; \\n for newline)
 press KEY[+KEY]           (e.g. press ctrl+l, press return, press ctrl+shift+t, press alt+tab)
 hold KEY | release KEY    (modifiers: control, alt, shift, super)
 hold mouse [left|right|middle] | release mouse
-wait MS                   (max 10000)
+wait MS                   (milliseconds, max 10000)
 open "Name"               (open Ubuntu app, folder like "Downloads", "https://...", or "mailto:...")
 open "https://..." in "Firefox"   (open a URL directly in a named browser; launches it if needed)
 open W2                   (switch to an open window by its id from Open windows)
@@ -27,8 +27,9 @@ close W2                  (close exactly that window; it is checked that it clos
 open "Terminal" in "~/path/to/folder"   (NEW terminal window in that folder; a folder name alone also works)
 open "App" in "~/path/to/folder"   (start an app such as Antigravity or VS Code on a folder or file)
 open "https://..." in "Firefox" same tab   (replace the page in the browser's current tab)
-run "shell command"       (runs in the background from the home folder; you get its output next turn)
+run "shell command"       (runs in the background from the home folder; you get its output next turn. Keep it on one line: && or ; between steps, \\n for a line break, \\" for a quote inside)
 upload "~/path/to/folder" to "repo-name"   (puts a whole local folder into an existing GitHub repo of the user)
+delegate "claude" "what to do" in "folder"   (hands a coding job to claude, codex, or agy in that project folder)
 copy X Y W H              (copy screenshot region to clipboard)
 inspect X Y W H           (zoom into a region; you receive the crop next turn)
 say "short reply"         (shown/spoken to user; at most 10 words, only when it adds something)
@@ -50,6 +51,7 @@ Ubuntu Linux rules:
 - To search a website, open its results URL directly, e.g. open "https://www.youtube.com/results?search_query=cricket+videos".
 - Add same tab when the user says same/current tab or no new tab, or points at something already open ("in the YouTube you opened", "in the latest one"). Otherwise omit it.
 - Use the earlier requests (if listed) to resolve words like it, that, again, same, latest. Do not redo them.
+- You do not see earlier screenshots again. If you will need a name, number or text from this window later, write note "..." with it before you switch to another window.
 - Write done only for what really happened. If the task cannot be completed, write done "FAILED: reason".
 - If the task is only to open something, emit open then done in the same turn, with no wait.
 - For files, folders, git and anything a terminal could do, use run. Never open or type into a terminal window unless the user asks for one.
@@ -63,12 +65,15 @@ Ubuntu Linux rules:
 - Do not add wait after open or click: the next screenshot is taken once the page has settled.
 - Always give click its visible name, exactly as shown on screen.
 - After typing or submitting something, stop without done: you will be shown the result. Write done only once you can SEE that it worked; otherwise fix it.
+- type without a #N adds to what a field already holds. To replace it, press ctrl+a first.
+- In a file list or on the desktop one click or press only selects; double opens.
 - If the screen does not show where text will go, click exactly on its placeholder text first (not the buttons below it). Never guess a shortcut to focus a field.
 - The task is usually dictated, so names can be misheard ("integrity" = Antigravity, "fireworks" = Firefox, "make space" = backspace). Use the sensible reading, given the open windows.
 - Dictation also capitalizes words: in a terminal, type commands the way Linux spells them (claude, git, ls).
 - "New conversation" or "new chat" means the app the user was just working with (see the earlier requests). If that app is not open or did not open, say so; never type /clear or similar into another program instead.
 - If you cannot act without a detail only the user knows (which text, which file), write done with one short question, e.g. done "What should the prompt say?". The next request is the answer.
-- If a Saved workflow matches this request: ask ONLY for items under "Ask the user ONLY if missing" that are not already in the request or earlier messages; use all Remembered defaults automatically without asking; follow the saved Steps in order. Never solve or bypass a CAPTCHA, and never enter passwords, OTPs, or payment PINs — stop with done and ask the user to complete that step.
+- If a Saved workflow matches this request: ask ONLY for items under "Ask the user ONLY if missing" that are not already in the request or earlier messages; use all Remembered defaults automatically without asking; follow the saved Steps in order. Never enter passwords, OTPs, or payment PINs — stop with done and ask the user to complete that step.
+- Never work out or bypass a CAPTCHA yourself. Fill in everything else, then write done "Please fill in the CAPTCHA, or tell me its answer, and I will continue." If the user's request states the answer to enter (e.g. "the captcha answer is 111"), type exactly that, submit, and carry on with the task. If it is rejected or a new one appears, ask again.
 - When asked to give another AI tool a prompt, write a complete, specific prompt (features, pages, style) on one line, then press return.
 - Click the exact center of targets. Never guess coordinates outside the screenshot.
 - Never send, delete, buy, post, submit, or enter credentials unless the user explicitly asked.
@@ -82,7 +87,7 @@ press #N                  (press a button, link, checkbox, radio, menu item, tab
 select #N "Option"        (select an option in a dropdown/combobox or list)
 click #N right            (right-click element #N to open its context menu)
 double #N                 (double-click element #N)
-type #N "text"            (focus field #N and insert text)
+type #N "text"            (put text into field #N; what a one-line field held is replaced)
 focus #N                  (focus element #N)
 - Prefer #N commands over raw pixel coordinates whenever the target is in the list — they are exact and work in Background mode without moving the user's mouse.
 - When a list item or settings tab is shown as option #N, press #N selects it directly.
@@ -186,7 +191,7 @@ def build_turn_context(
             "The screen was NOT read this turn, to save time. Only open, close, run, upload, wait, say and done work now. "
             "If open commands complete the whole task, emit them and done. If more steps follow, open the most direct page "
             "for it (prefilled through its URL) WITHOUT done; you will see the page next turn. "
-            "If you must see the current screen first, reply with only: wait 1"
+            "If you must see the current screen first, reply with only: wait 100"
         )
     if memory:
         lines.extend(memory)

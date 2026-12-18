@@ -57,6 +57,14 @@ skydive = "skydive.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+skydive = [
+  "ubuntu/gnome_extension/skydive@skydive-ubuntu/*",
+  "ubuntu/*_helper.py",
+  "benchmarks/*.json",
+  "starter_workflows/*.json",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

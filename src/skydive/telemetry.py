@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,12 +44,29 @@ class ActionTiming:
 class Telemetry:
     """Append-only JSONL run recorder with secret redaction."""
 
-    def __init__(self, run_id: str | None = None, directory: Path | None = None):
-        self.run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
+    def __init__(self, run_id: str | None = None, directory: Path | None = None, *, record_frames: bool = False):
+        self.run_id = run_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"  # two runs may start in one second
         self.directory = directory or runs_dir()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / f"run-{self.run_id}.jsonl"
+        self.frames_dir = self.directory / f"run-{self.run_id}-frames"
+        self.record_frames = record_frames
         self.records: list[dict[str, Any]] = []
+
+    def save_frame(self, turn: int, jpeg: bytes, *, tag: str = "") -> str:
+        """Save a local JPEG frame for GUI replay when `record_frames` is enabled. Returns relative path."""
+        if not self.record_frames or not jpeg:
+            return ""
+        try:
+            self.frames_dir.mkdir(parents=True, exist_ok=True)
+            self.frames_dir.chmod(0o700)
+            suffix = f"-{tag}" if tag else ""
+            out = self.frames_dir / f"turn-{turn:02d}{suffix}.jpg"
+            out.write_bytes(jpeg)
+            out.chmod(0o600)
+            return str(out.relative_to(self.directory))
+        except OSError:
+            return ""
 
     def record(self, kind: str, **fields: Any) -> None:
         entry = {"ts": time.time(), "kind": kind}
@@ -87,6 +105,33 @@ def load_run(path: Path) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
     return out
+
+
+def list_runs(directory: Path | None = None, limit: int = 40) -> list[Path]:
+    """Return recent saved run JSONL files, newest first."""
+    base = directory or runs_dir()
+    if not base.is_dir():
+        return []
+    return sorted(base.glob("run-*.jsonl"), reverse=True)[:limit]
+
+
+def export_scrubbed_run(run_path: Path, dest: Path) -> Path:
+    """Export a run's records with secrets scrubbed and without raw screenshot bytes."""
+    records = load_run(run_path)
+    cleaned: list[dict[str, Any]] = []
+    for rec in records:
+        item = {}
+        for k, v in rec.items():
+            if k == "frame_file":
+                continue
+            item[k] = redact(v) if isinstance(v, str) else v
+        cleaned.append(item)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        json.dumps({"run": run_path.name, "records": cleaned}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return dest
 
 
 def format_replay_table(records: list[dict[str, Any]]) -> str:

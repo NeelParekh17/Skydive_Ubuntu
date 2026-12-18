@@ -276,6 +276,39 @@ class WorkflowStore:
             self._items = []
             self._save()
 
+    def export_to(self, dest: Path, *, name: str = "") -> int:
+        """Export one or all saved workflows (sanitized, secret-free) to a JSON file."""
+        if name:
+            wf = self.get(name)
+            items = [wf] if wf is not None else []
+        else:
+            items = self.list_all()
+        if not items:
+            return 0
+        payload = {"version": 1, "workflows": [asdict(w.sanitize()) for w in items]}
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return len(items)
+
+    def import_from(self, src: Path) -> int:
+        """Import workflows from a JSON file, sanitizing every field and skipping secrets."""
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("workflows"), list):
+            entries = raw["workflows"]
+        elif isinstance(raw, list):
+            entries = raw
+        elif isinstance(raw, dict):
+            entries = [raw]
+        else:
+            return 0
+        imported = 0
+        for item in entries:
+            wf = Workflow.from_dict(item) if isinstance(item, dict) else None
+            if wf is not None:
+                self.upsert(wf)
+                imported += 1
+        return imported
+
     def match(
         self,
         task_text: str,

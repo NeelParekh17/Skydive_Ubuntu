@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Awaitable, Callable
+from typing import AsyncIterator, Awaitable, Callable
 
+from ..coding import delegate_line
 from ..commands import MUTATING, Command, LineParser, Rejected, parse_line, quote
 from ..config import Config, data_dir
 from ..decide import Decider, get_decider
@@ -18,18 +20,24 @@ from ..providers import Provider, ProviderError, get_provider
 from ..providers.base import blip_delay
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
+from ..safety.shield import PrivacyShield
 from ..telemetry import ActionTiming, Telemetry
-from ..types import CompanionState, ElementTable, Frame, Message, Mode, TaskItem, TaskStep
+from ..types import CompanionState, ElementTable, Frame, Message, Mode, OverlayShape, TaskItem, TaskStep
 from ..ubuntu.agent_desktop import AgentDesktopBridge
-from ..ubuntu.apps import list_override_popups, resolve_desktop_app, work_window
+from ..ubuntu.apps import list_override_popups, list_running_windows, resolve_desktop_app, work_window
 from ..ubuntu.atspi import AtspiBridge
 from ..ubuntu.capture import ScreenCapturer
+from ..ubuntu.cdp import CdpBridge
+from ..ubuntu.env import screen_locked
 from ..ubuntu.executor import UbuntuExecutor
 from ..ubuntu.github import UploadError, plan_upload
 from ..ubuntu.shell import fix_command_case, is_terminal
 from ..ubuntu.windows import find_one, is_claude_session, is_window_id, list_for_model, short_title
 from ..workflows import WorkflowStore
+from .grounder import locate as ground_locate
+from .numbers import parse_numbers
 from .prompt import build_system_prompt, build_turn_context
+from .undo import UNDO_REQUEST, undo_line
 
 # Requests that can be answered with `open` alone, so reading the screen first (~3s for Firefox) is wasted
 _OPEN_ONLY = re.compile(r"^(?:\W*(?:hey|ok|okay|please|so|now|can you)\b)*\W*(?:open|launch|go to|search|look up|visit)\b", re.I)
@@ -55,6 +63,9 @@ _FILE_TASK = re.compile(r"\b(?:folders?|files?|director(?:y|ies)|upload|push|com
 _POINTS_AT_SCREEN = re.compile(r"\b(?:screen|page|window|click|press|scroll|tab|here|selected|highlighted)\b", re.I)
 
 
+LOCKED = "The screen is locked, so nothing was done."
+
+
 def can_skip_screen(task: str) -> bool:
     if _FILE_TASK.search(task) and not _POINTS_AT_SCREEN.search(task):
         return True
@@ -71,6 +82,7 @@ _WINDOW_BUTTONS = frozenset({"minimise", "minimize", "restore", "restore down", 
 _STRUCTURE_ROLES = frozenset({"group", "webarea", "window", "separator", "toolbar", "scrollarea", "element", "panel"})
 
 
+_GAVE_UP = re.compile(r"\W*(?:sorry\W+)?(?:i\s+)?(?:can['’]?t|cannot|can not|couldn['’]?t|could not|(?:am |was |['’]m )?unable to)\b", re.I)
 _NO_SCREEN_VERBS = frozenset({"open", "close", "run", "upload"})
 _FORM_INPUT_ROLES = frozenset(
     {"combobox", "textfield", "textarea", "searchfield", "entry", "incrementor", "spinbutton", "slider"}
@@ -135,6 +147,34 @@ class RunResult:
     steps_executed: list[str] = field(default_factory=list)
 
 
+STOP_GRACE_S = 1.0  # what is under way may end cleanly for this long after a stop, then it is cut off
+
+
+async def _until(stream: AsyncIterator[str], stop: Callable[[], bool]) -> AsyncIterator[str]:
+    """The chunks of a model's reply, ending at once when `stop` becomes true, also while the model is still thinking."""
+
+    async def following() -> str | None:
+        return await anext(stream, None)
+
+    pending: asyncio.Task[str | None] | None = None
+    try:
+        while not stop():
+            pending = asyncio.create_task(following())
+            while not pending.done():
+                await asyncio.wait({pending}, timeout=0.05)
+                if stop() and not pending.done():
+                    return
+            if (chunk := pending.result()) is None:
+                return
+            yield chunk
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            await asyncio.wait({pending}, timeout=1.0)
+        if (close := getattr(stream, "aclose", None)) is not None and (pending is None or pending.done()):
+            await close()
+
+
 class BrainAgent:
     """Orchestrates screen capture, AT-SPI2, instant commands, streaming LLM, safety gate, and execution."""
 
@@ -146,6 +186,7 @@ class BrainAgent:
         decider: Decider | None = None,
         capturer: ScreenCapturer | None = None,
         atspi: AtspiBridge | None = None,
+        cdp: CdpBridge | None = None,
         executor: UbuntuExecutor | None = None,
         killswitch: KillSwitch | None = None,
         notes_store: AppNotesStore | None = None,
@@ -157,21 +198,33 @@ class BrainAgent:
         self.fake = fake
         self.provider = provider or get_provider(config.provider, config)
         self.decider = decider or get_decider(config.decider, config)
+        self.shield = PrivacyShield(config.privacy_shield, config.shield_apps)
         self.capturer = capturer or ScreenCapturer(
             max_width=config.max_width,
             jpeg_quality=config.jpeg_quality,
             private_app=config.private_app if config.private_mode else None,
             fake=fake,
         )
+        self.capturer.shield = self.shield
         self.atspi = atspi or AtspiBridge(fake=fake)
         self.agent_desktop = AgentDesktopBridge(fake=fake)
+        self.cdp = cdp or CdpBridge(fake=fake)
         self.executor = executor or UbuntuExecutor(
             capturer=self.capturer,
             atspi=self.atspi,
             agent_desktop=self.agent_desktop,
+            cdp=self.cdp,
+            shield=self.shield,
             fake=fake,
         )
+        self.executor.shield = self.shield
+        if self.executor.cdp is None:
+            self.executor.cdp = self.cdp
+        self.grounder: Provider | None = (
+            get_provider(config.grounder, config) if config.grounder.strip() else None
+        )
         self.killswitch = killswitch or KillSwitch()
+        self._dispatching: asyncio.Task[None] | None = None
         self.safety = SafetyGate(self.decider, confirmations=config.confirmations)
         self.notes_store = notes_store or AppNotesStore()
         self.memory = memory or MemoryStore(None if fake else data_dir() / "memory.json")
@@ -184,6 +237,10 @@ class BrainAgent:
         self._last_cmd_needs_vision: bool = False
         self._task_seq = 0
         self.tasks: dict[int, TaskItem] = {}
+        self._steer_queue: deque[str] = deque()
+        self._numbered_elements: ElementTable | None = None
+        self._numbered_window = (0, "")  # window id and title the numbers were drawn on
+        self._undo_stack: list[tuple[str, str, int]] = []  # what was done, how to take it back, in which window
 
         # Always release held keys/buttons when emergency stop fires
         self.killswitch.on_stop(lambda _reason: self.executor.release_all())
@@ -193,9 +250,189 @@ class BrainAgent:
         self.provider = get_provider(config.provider, config)
         self.decider = get_decider(config.decider, config)
         self.safety = SafetyGate(self.decider, confirmations=config.confirmations)
+        self.shield = PrivacyShield(config.privacy_shield, config.shield_apps)
+        self.capturer.shield = self.shield
+        self.executor.shield = self.shield
+        self.grounder = get_provider(config.grounder, config) if config.grounder.strip() else None
         self.capturer.max_width = config.max_width
         self.capturer.jpeg_quality = config.jpeg_quality
         self.capturer.set_private_app(config.private_app if config.private_mode else None)
+
+    def steer(self, text: str) -> None:
+        """Queue a mid-task correction so the running loop drops its stale plan and pivots immediately."""
+        clean = text.strip()
+        if clean:
+            self._steer_queue.append(clean)
+
+    def _drain_steer(self) -> list[str]:
+        notes: list[str] = []
+        while self._steer_queue:
+            notes.append(self._steer_queue.popleft())
+        return notes
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def _instant_reply(self, text: str, mode: Mode, ok: bool, msg: str) -> RunResult:
+        self._task_seq += 1
+        item = TaskItem(id=self._task_seq, text=text, mode=mode, status="done" if ok else "error", summary=msg)
+        item.finished_at = time.time()
+        self.tasks[item.id] = item
+        return RunResult(ok=ok, summary=msg, error="" if ok else msg, task=item, instant=True)
+
+    def _remember_undo(self, cmd: Command, mode: Mode, elements: ElementTable | None) -> None:
+        """Only the latest step can be undone: after a click or Return, Ctrl+Z would hit something else."""
+        if cmd.verb not in MUTATING and not cmd.verb.startswith("el_"):
+            return
+        el = cmd.element()
+        rev = "" if el is not None and el.ref_id.startswith("cdp:") else undo_line(cmd)
+        if not rev:
+            self._undo_stack.clear()
+            return
+        xid = 0
+        if not self.fake:
+            wins = list_running_windows()
+            pid = (el.pid if el else 0) or (elements.pid if elements else 0)
+            if mode == Mode.BACKGROUND and pid:
+                win = next((w for w in wins if w.pid == pid), None)
+            else:
+                win = next((w for w in wins if w.active), None)
+            xid = win.xid if win else 0
+        self._undo_stack.append((cmd.describe(), rev, xid))
+        del self._undo_stack[:-20]
+
+    async def undo_last(
+        self,
+        *,
+        mode: Mode | None = None,
+        callbacks: RunCallbacks | None = None,
+    ) -> RunResult:
+        """Revert the most recent reversible step Skydive performed."""
+        cb = callbacks or RunCallbacks()
+        effective_mode = mode or Mode.parse(self.config.default_mode)
+        if not self._undo_stack:
+            return self._instant_reply("undo", effective_mode, False, "The last step cannot be undone safely.")
+        if effective_mode == Mode.BACKGROUND and not self.config.allow_drive_mode and not self.fake:
+            return self._instant_reply("undo", effective_mode, False, "Undo needs the keyboard, and Drive mode is off in Settings.")
+        orig_desc, undo_cmd, xid = self._undo_stack.pop()
+        if xid and not any(w.xid == xid for w in list_running_windows()):
+            return self._instant_reply(
+                "undo", effective_mode, False, f"Cannot undo {orig_desc}: the window it was done in is closed."
+            )
+        # Explicit user-triggered undo sends a single reversible shortcut (e.g. ctrl+z)
+        # even when default mode is Background; Guide and Dry-Run remain strictly non-mutating.
+        run_mode = Mode.DRIVE if effective_mode == Mode.BACKGROUND else effective_mode
+        res = await self.execute_lines([undo_cmd], mode=run_mode, callbacks=cb, window=xid, keep_stop=True, _record_undo=False)
+        res.instant = True
+        if res.ok:
+            res.summary = f"Undid {orig_desc} ({undo_cmd})"
+        return res
+
+    async def _handle_numbers(
+        self,
+        action: str,
+        cmd_line: str,
+        *,
+        task_text: str,
+        mode: Mode,
+        cb: RunCallbacks,
+        telemetry: Telemetry,
+    ) -> RunResult:
+        self._task_seq += 1
+        task_item = TaskItem(id=self._task_seq, text=task_text, mode=mode)
+        self.tasks[task_item.id] = task_item
+        if action == "hide":
+            self._hide_numbers()
+            msg = "Hid numbered targets."
+            task_item.status = "done"
+            task_item.summary = msg
+            return RunResult(ok=True, summary=msg, task=task_item, instant=True)
+
+        if action == "show":
+            self._hide_numbers()
+            target_filter = self.config.private_app if self.config.private_mode else ""
+            front = None if (self.fake or target_filter) else work_window()
+            if front is not None and self.shield.protects(front):
+                msg = "Privacy shield is active; numbered targets are hidden for this window."
+                task_item.status = "error"
+                task_item.summary = msg
+                return RunResult(ok=False, summary=msg, error=msg, task=task_item, instant=True)
+            els, _ = await self.read_window(app=target_filter)
+            self._numbered_elements = els
+            self._numbered_window = (front.xid, front.title) if front else (0, "")
+            shown = 0
+            for el in els.elements.values():
+                if el.width > 0 and el.height > 0:
+                    self.executor._emit_overlay(
+                        OverlayShape(
+                            kind="number",
+                            x=el.x,
+                            y=el.y,
+                            w=el.width,
+                            h=el.height,
+                            step_num=el.id,
+                            label=el.display_name[:28],
+                            keep=True,
+                        )
+                    )
+                    shown += 1
+            if not shown:
+                self._numbered_elements = None
+            msg = f"Showing {shown} numbered targets. Say 'click N' or 'hide numbers'." if shown else "No numbered targets found in the active window."
+            task_item.status = "done" if shown else "error"
+            task_item.summary = msg
+            return RunResult(ok=shown > 0, summary=msg, error="" if shown else msg, task=task_item, instant=True)
+
+        # action == "act": only on numbers the user can see, and only while that window is still in front
+        els = self._numbered_elements
+        front = None if (self.fake or self.config.private_mode) else work_window()
+        if front is not None and (front.xid, front.title) != self._numbered_window:
+            self._hide_numbers()
+            msg = "The window has changed since the numbers were shown. Say 'show numbers' again."
+            task_item.status = "error"
+            task_item.summary = msg
+            return RunResult(ok=False, summary=msg, error=msg, task=task_item, instant=True)
+        if self._numbered_window[0]:
+            self.executor.pin_window(self._numbered_window[0])
+        frame = Frame(jpeg=b"", width=1280, height=720)
+        parsed = parse_line(cmd_line, width=frame.width, height=frame.height, elements=els)
+        if not isinstance(parsed, Command):
+            msg = parsed.reason if isinstance(parsed, Rejected) else f"No target for '{cmd_line}'"
+            task_item.status = "error"
+            task_item.summary = msg
+            return RunResult(ok=False, summary=msg, error=msg, task=task_item, instant=True)
+        ok, msg, _ = await self._run_single_command(
+            parsed,
+            mode=mode,
+            task_text=task_text,
+            task_item=task_item,
+            frame=frame,
+            elements=els,
+            cb=cb,
+            telemetry=telemetry,
+            turn=1,
+        )
+        task_item.status = "done" if ok else "error"
+        task_item.summary = msg
+        if ok and mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake and not self.killswitch.stopped:
+            # The click may have changed what is on screen, so the numbers are drawn again
+            await asyncio.sleep(0.4)
+            await self._handle_numbers("show", "", task_text=task_text, mode=mode, cb=cb, telemetry=telemetry)
+        return RunResult(
+            ok=ok,
+            summary=msg,
+            error="" if ok else msg,
+            task=task_item,
+            turns=1,
+            instant=True,
+            steps_executed=[f"{cmd_line} -> {msg}"],
+        )
+
+    def _hide_numbers(self) -> None:
+        if self._numbered_elements is not None:
+            self.executor._emit_overlay(OverlayShape(kind="clear"))
+        self._numbered_elements = None
 
     def _emit_state(self, cb: RunCallbacks, state: CompanionState, detail: str = "") -> None:
         if cb.on_state:
@@ -219,6 +456,40 @@ class BrainAgent:
             except Exception:
                 pass
 
+    async def _frame_with_picture(self, frame: Frame) -> Frame:
+        """For the confirmation box: turns that only read the accessibility tree have taken no screenshot."""
+        if frame.jpeg:
+            return frame
+        try:
+            return await asyncio.to_thread(self.capturer.capture, force=True) or frame
+        except Exception:
+            return frame
+
+    async def read_window(self, *, app: str = "", max_elements: int = 80) -> tuple[ElementTable, str]:
+        """Controls of the window in front (or of `app`), and why they are withheld if they are."""
+        front = None if (self.fake or app) else work_window()
+        if app and self.shield.protects_name(app):
+            return ElementTable(), f"privacy shield: '{app}' is protected"
+        if self.shield.protects(front):
+            return ElementTable(), f"privacy shield: '{front.app_name}' is protected"
+        els = ElementTable()
+        if self.config.browser_bridge and front is not None and is_browser(front.app_name) and await self.cdp.available():
+            els = await self.cdp.snapshot(max_elements=max_elements, window=front, scale=self.capturer.display_scale())
+        if len(els) == 0 and self.agent_desktop.available and not self.fake:
+            els = self.agent_desktop.snapshot(
+                app_name=app,
+                pid=front.pid if front else 0,
+                window_title=front.title if front else "",
+                max_elements=max_elements,
+            )
+        if len(els) == 0 or not any(e.width > 0 and e.height > 0 for e in els.elements.values()):
+            atspi_els = self.atspi.snapshot(app_name=app, pid=front.pid if front else 0)
+            if any(e.width > 0 and e.height > 0 for e in atspi_els.elements.values()) or len(els) == 0:
+                els = atspi_els
+        if self.shield.protects_name(els.app_name):
+            return ElementTable(), f"privacy shield: '{els.app_name}' is protected"
+        return els, ""
+
     async def _run_single_command(
         self,
         cmd: Command,
@@ -236,12 +507,36 @@ class BrainAgent:
         inference_ms: float = 0.0,
         needs_label: bool = False,
         in_terminal: bool = False,
+        record_undo: bool = True,
     ) -> tuple[bool, str, Frame | None]:
         """Validate with SafetyGate, prompt for confirmation if needed, then execute."""
         if self.killswitch.stopped:
             return False, self.killswitch.reason or "Stopped", None
         if self.killswitch.paused:
             return False, "Paused (user took control)", None
+
+        # Optional pluggable click-grounder refines named pixel targets before gating/clicking
+        if (
+            self.grounder is not None
+            and cmd.verb in {"click", "double"}
+            and frame.jpeg
+            and cmd.args.get("label")
+            and "x" in cmd.args
+            and "y" in cmd.args
+        ):
+            refined = await ground_locate(
+                self.grounder,
+                frame,
+                str(cmd.args["label"]),
+                int(cmd.args["x"]),
+                int(cmd.args["y"]),
+            )
+            if refined is not None:
+                self._emit_log(
+                    cb,
+                    f"[grounder] refined '{cmd.args['label']}' ({cmd.args['x']},{cmd.args['y']}) -> {refined}",
+                )
+                cmd.args["x"], cmd.args["y"] = refined
 
         # Hit-test coordinate clicks against AT-SPI elements for safety floor!
         target_el = cmd.element()
@@ -250,7 +545,7 @@ class BrainAgent:
             target_el = elements.hit_test(sx, sy)
         focused_el = elements.focused_element() if elements else None
 
-        if cmd.verb in {"run", "upload"} and self.config.private_mode:
+        if cmd.verb in {"run", "upload", "delegate"} and self.config.private_mode:
             return False, f"DENIED: {cmd.verb} is off in Private mode", None
 
         if not self.fake and (cmd.verb == "close" or (cmd.verb == "open" and is_window_id(cmd.args["text"]))):
@@ -305,6 +600,23 @@ class BrainAgent:
             if mode == Mode.DRY_RUN:
                 self._emit_log(cb, f"[dry-run] would ask confirmation: {cmd.describe()} ({verdict.reason})")
             else:
+                if verdict.anchor is None:
+                    shot = frame
+                    if "x" in cmd.args and "y" in cmd.args:
+                        sx, sy = frame.to_screen_coords(cmd.args["x"], cmd.args["y"])
+                        verdict.anchor = (sx, sy, 0, 0)
+                        if not verdict.preview and (shot := await self._frame_with_picture(frame)).jpeg:
+                            verdict.preview = self.capturer.preview_crop(shot, *shot.from_screen_coords(sx, sy))
+                    elif target_el is not None and target_el.width > 0 and target_el.height > 0:
+                        verdict.anchor = (target_el.x, target_el.y, target_el.width, target_el.height)
+                        if not verdict.preview and (shot := await self._frame_with_picture(frame)).jpeg:
+                            fx1, fy1 = shot.from_screen_coords(target_el.x, target_el.y)
+                            fx2, fy2 = shot.from_screen_coords(
+                                target_el.x + target_el.width, target_el.y + target_el.height
+                            )
+                            verdict.preview = self.capturer.preview_crop(
+                                shot, fx1, fy1, max(4, fx2 - fx1), max(4, fy2 - fy1)
+                            )
                 self._emit_state(cb, CompanionState.PAUSED, f"Confirm: {cmd.describe()}")
                 approved = False
                 if cb.on_confirm is not None:
@@ -329,6 +641,8 @@ class BrainAgent:
         self._last_cmd_needs_vision = False
         res = await self.executor.execute(cmd, mode=mode, frame=frame, elements=elements)
         self._last_cmd_needs_vision = bool(res.needs_vision)
+        if res.ok and record_undo and mode in (Mode.DRIVE, Mode.BACKGROUND):
+            self._remember_undo(cmd, mode, elements)
         status = "dry-run" if mode == Mode.DRY_RUN else ("done" if res.ok else "error")
         step = TaskStep(command=cmd.describe(), status=status, detail=res.summary or res.error)
         self._emit_step(cb, task_item, step)
@@ -367,24 +681,42 @@ class BrainAgent:
         *,
         mode: Mode = Mode.DRY_RUN,
         callbacks: RunCallbacks | None = None,
+        elements: ElementTable | None = None,
+        keep_stop: bool = False,
+        window: int = 0,
+        _record_undo: bool = True,
     ) -> RunResult:
-        """Validate and run explicit Skydive command lines directly (used by MCP & scripts)."""
+        """Validate and run explicit Skydive command lines directly (used by MCP & scripts).
+
+        `elements` is the table that `#N` refers to (default: a fresh one). The first line that fails ends the
+        run, because the lines after it were written for a screen that it should have produced.
+        `window` is where the first input must land (default: whatever is in front).
+        `keep_stop` makes an earlier stop count, for callers that run one batch in several calls.
+        """
         cb = callbacks or RunCallbacks()
-        self.killswitch.reset()
+        if not keep_stop:
+            self.killswitch.reset()
+        if mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake and await asyncio.to_thread(screen_locked):
+            return self._instant_reply("; ".join(lines), mode, False, LOCKED)
+        self.executor.pin_window(window)  # an earlier request's window says nothing about these lines
         self._task_seq += 1
         task_item = TaskItem(id=self._task_seq, text="; ".join(lines), mode=mode)
         self.tasks[task_item.id] = task_item
-        telemetry = Telemetry()
+        telemetry = Telemetry(record_frames=self.config.record_frames)
         frame = self.capturer.latest()
-        elements = self.atspi.snapshot(app_name=self.config.private_app if self.config.private_mode else "")
+        if elements is None:
+            elements = self.atspi.snapshot(app_name=self.config.private_app if self.config.private_mode else "")
         executed: list[str] = []
+        any_failed = False
 
         for idx, raw in enumerate(lines):
             parsed = parse_line(raw, width=frame.width, height=frame.height, index=idx, elements=elements)
             if not isinstance(parsed, Command):
                 reason = parsed.reason if isinstance(parsed, Rejected) else "not a command"
                 self._emit_step(cb, task_item, TaskStep(command=raw, status="error", detail=reason))
-                continue
+                executed.append(f"{raw} -> ERR: {reason}")
+                any_failed = True
+                break
             ok, msg, _ = await self._run_single_command(
                 parsed,
                 mode=mode,
@@ -395,16 +727,21 @@ class BrainAgent:
                 cb=cb,
                 telemetry=telemetry,
                 turn=1,
+                record_undo=_record_undo,
             )
             executed.append(f"{parsed.raw} -> {msg}")
-            if not ok and self.killswitch.stopped:
+            if not ok:
+                any_failed = True
                 break
+        executed += [f"{raw} -> skipped" for raw in lines[len(executed) :]]
 
-        task_item.status = "stopped" if self.killswitch.stopped else "done"
+        overall_ok = not self.killswitch.stopped and not any_failed and bool(executed)
+        task_item.status = "stopped" if self.killswitch.stopped else ("done" if overall_ok else "error")
         task_item.finished_at = time.time()
         return RunResult(
-            ok=not self.killswitch.stopped,
+            ok=overall_ok,
             summary="; ".join(executed) or "No commands executed",
+            error="" if overall_ok else ("; ".join(executed) or "No commands executed"),
             task=task_item,
             turns=1,
             telemetry_path=str(telemetry.path),
@@ -417,18 +754,55 @@ class BrainAgent:
         *,
         mode: Mode | None = None,
         callbacks: RunCallbacks | None = None,
+        keep_stop: bool = False,
     ) -> RunResult:
-        """Run a user request and remember it, so the next request can refer back to it."""
+        """Run a user request and remember it, so the next request can refer back to it.
+        `keep_stop`: the caller has reset the stop itself, so one that came since then already counts."""
+        if not keep_stop:
+            self.killswitch.reset()
         if reply := self._memory_reply(task_text, callbacks or RunCallbacks()):
             return reply
-        res = await self._run_task(task_text, mode=mode, callbacks=callbacks)
+        res = await self._stoppable_task(task_text, mode=mode, callbacks=callbacks)
+        while (late := self._drain_steer()) and not (self.killswitch.stopped or self.killswitch.paused):
+            # A correction that came in as the task was ending still counts, as a request of its own
+            self.memory.record(task_text, res.summary, ok=res.ok, opened=[])
+            task_text = " ".join(late)
+            res = await self._stoppable_task(task_text, mode=mode, callbacks=callbacks)
         if res.task.mode != Mode.DRY_RUN:
             opened = [s.rsplit(" -> ", 1)[0] for s in res.steps_executed if s.startswith("open ")]
             self.memory.record(task_text, res.summary, ok=res.ok, opened=opened)
         return res
 
-    async def _unverified(self, verbs: list[str], before) -> str:
+    async def _stoppable_task(self, task_text: str, *, mode: Mode | None, callbacks: RunCallbacks | None) -> RunResult:
+        """_run_task, but a stop ends it whatever it is waiting for."""
+        task = asyncio.create_task(self._run_task(task_text, mode=mode, callbacks=callbacks))
+        stopped_at = 0.0
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.1)
+                if not self.killswitch.stopped:
+                    continue
+                stopped_at = stopped_at or time.monotonic()
+                if time.monotonic() - stopped_at > STOP_GRACE_S and not task.done():
+                    break
+            else:
+                return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                if self._dispatching is not None:
+                    self._dispatching.cancel()
+                await asyncio.wait({task}, timeout=1.0)
+        self.executor.release_all()
+        return self._instant_reply(
+            task_text, mode or Mode.parse(self.config.default_mode), False, self.killswitch.reason or "Stopped by user."
+        )
+
+    async def _unverified(self, verbs: list[str], before, *, turn: int = 1) -> str:
         """Why `done` cannot be trusted yet, or "" if it can."""
+        acts = [v for v in verbs if v in MUTATING and v not in _NO_SCREEN_VERBS]
+        if turn > 1 and len(acts) > 1:
+            return "several actions ran and their result has not been seen"
         if {"type", "el_type"} & set(verbs):
             return "text was typed but the result has not been seen"
         if {"click", "double", "press", "drag", "el_press", "el_right_click", "el_double", "el_select"} & set(verbs):
@@ -440,23 +814,25 @@ class BrainAgent:
     def _wait_for_app(self, name: str, was_running: bool) -> None:
         """Wait for a just-opened app's window to appear and finish drawing."""
         deadline = time.monotonic() + (1.0 if was_running else 12.0)
-        while work_window(name) is None and time.monotonic() < deadline:
+        stop = self.executor.should_stop
+        while work_window(name) is None and time.monotonic() < deadline and not stop():
             time.sleep(0.2)
         try:
-            self.capturer.wait_until_settled(min_s=0.2 if was_running else 1.5, max_s=1.0 if was_running else 6.0)
+            self.capturer.wait_until_settled(min_s=0.2 if was_running else 1.5, max_s=1.0 if was_running else 6.0, should_stop=stop)
         except Exception:
             pass
 
     def _wait_for_page(self, old_title: str, verbs: set[str]) -> None:
         t0 = time.monotonic()
         limit = 2.5 if "open" in verbs else 1.0 if verbs & {"click", "double"} else 0.0
-        while time.monotonic() - t0 < limit:
+        stop = self.executor.should_stop
+        while time.monotonic() - t0 < limit and not stop():
             time.sleep(0.15)
             win = work_window()
             if win is not None and old_title and win.title != old_title:
                 break
         try:
-            self.capturer.wait_until_settled(min_s=0.3, max_s=2.0)
+            self.capturer.wait_until_settled(min_s=0.3, max_s=2.0, should_stop=stop)
         except Exception:
             pass  # private mode without a visible window, Wayland without a grabber, ...
 
@@ -487,12 +863,53 @@ class BrainAgent:
         """Run a user request end-to-end (instant command fast path or streaming multi-turn planner)."""
         cb = callbacks or RunCallbacks()
         effective_mode = mode or Mode.parse(self.config.default_mode)
-        self.killswitch.reset()
+        if effective_mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake and await asyncio.to_thread(screen_locked):
+            return self._instant_reply(task_text, effective_mode, False, LOCKED)
         self._task_seq += 1
         task_item = TaskItem(id=self._task_seq, text=task_text, mode=effective_mode)
         self.tasks[task_item.id] = task_item
-        telemetry = Telemetry()
+        telemetry = Telemetry(record_frames=self.config.record_frames)
         telemetry.record("start", task=task_text, mode=effective_mode.value, provider=self.provider.name)
+
+        # ---- 0. Offline Undo, Numbered Targets ("show numbers" / "click 12"), and Coding Delegation ----
+        if effective_mode != Mode.GUIDE and UNDO_REQUEST.match(task_text):
+            return await self.undo_last(mode=effective_mode, callbacks=cb)
+        num_req = parse_numbers(task_text)
+        # "press 5" is about a number on screen only while numbers are shown; otherwise it is an ordinary request
+        if num_req and (num_req[0] != "act" or self._numbered_elements is not None):
+            return await self._handle_numbers(
+                num_req[0], num_req[1], task_text=task_text, mode=effective_mode, cb=cb, telemetry=telemetry
+            )
+        self._hide_numbers()
+        if effective_mode != Mode.GUIDE and (del_line := delegate_line(task_text)):
+            del_cmd = parse_line(del_line, width=1280, height=720)
+            if isinstance(del_cmd, Command):
+                self._emit_log(cb, f"[delegate] {del_line}")
+                ok, msg, _ = await self._run_single_command(
+                    del_cmd,
+                    mode=effective_mode,
+                    task_text=task_text,
+                    task_item=task_item,
+                    frame=Frame(jpeg=b"", width=1280, height=720),
+                    elements=None,
+                    cb=cb,
+                    telemetry=telemetry,
+                    turn=1,
+                )
+                task_item.status = "done" if ok else "error"
+                task_item.summary = msg
+                task_item.finished_at = time.time()
+                self._emit_state(cb, CompanionState.DONE if ok else CompanionState.ERROR, msg)
+                return RunResult(
+                    ok=ok,
+                    summary=msg,
+                    error="" if ok else msg,
+                    task=task_item,
+                    turns=1,
+                    instant=True,
+                    telemetry_path=str(telemetry.path),
+                    steps_executed=[f"{del_line} -> {msg}"],
+                )
 
         t_start = time.monotonic()
         active_app = (
@@ -580,6 +997,9 @@ class BrainAgent:
         failed = False  # the task as a whole did not succeed
         pending_error = ""  # error from the latest turn that nothing has recovered from yet
         declined: list[str] = []
+        steer_notes: list[str] = []
+        nudged = False  # asked once to try another way before giving up
+        empty_turns = 0  # replies in a row that held no command
         memory_lines = self.memory.context_lines()
         recent_entries = self.memory.recent_entries()
         workflow_lines = self.workflows.context_lines(task_text, recent=recent_entries)
@@ -616,6 +1036,12 @@ class BrainAgent:
             for turn in range(1, turn_limit + 1):
                 if self.killswitch.stopped:
                     break
+                if steered_before := self._drain_steer():
+                    for note in steered_before:
+                        self._emit_log(cb, f"[steer] {note}")
+                        steer_notes.append(note)
+                        history.append(f"User steering update (follow this now): {note}")
+                    force_vision = True
                 if time.monotonic() - t_start - self.executor.waited_for_mouse_s > self.config.max_seconds:
                     done_summary = "Reached maximum time limit."
                     failed = True
@@ -665,9 +1091,38 @@ class BrainAgent:
                 # a screenshot, never the tree of some other window behind it.
                 target_win = (front if drive_live else work_window()) if not (self.fake or target_app_filter) else None
                 target_pid = target_win.pid if target_win is not None else 0
+                shielded_front = bool(not self.fake and target_win is not None and self.shield.protects(target_win))
+                if shielded_front:
+                    self._emit_log(cb, f"[privacy-shield] hiding protected window '{target_win.app_name}'")
+
+                # Optional Browser/Electron CDP bridge: direct DOM `#N` controls when targeting a browser
+                # (or when no desktop GUI window exists, e.g. headless CDP). Never hijack a focused non-browser app.
+                if (
+                    self.config.browser_bridge
+                    and (web or target_win is None)
+                    and screen_read
+                    and not self.fake
+                    and not shielded_front
+                ):
+                    if await self.cdp.available():
+                        cdp_els = await self.cdp.snapshot(
+                            max_elements=90, window=target_win, scale=self.capturer.display_scale()
+                        )
+                        if len(cdp_els) > 0 or effective_mode == Mode.BACKGROUND:
+                            elements = cdp_els
+                            web = True
+                            self._emit_log(cb, f"[cdp] {elements.window_title or 'Browser'}: {len(elements)} DOM elements")
+                            if frame is None and effective_mode == Mode.BACKGROUND:
+                                cdp_frame = await self.cdp.capture_frame(
+                                    max_width=self.config.max_width,
+                                    quality=self.config.jpeg_quality,
+                                )
+                                if cdp_frame is not None:
+                                    frame = cdp_frame
+                                    images = [frame]
 
                 # A browser's tree is slow (~3s) and holds only toolbar buttons without positions
-                if use_tree_only and screen_read and not web:
+                if use_tree_only and screen_read and not web and not shielded_front:
                     elements = self.agent_desktop.snapshot(
                         app_name=target_app_filter,
                         pid=target_pid,
@@ -722,7 +1177,7 @@ class BrainAgent:
                     # Vision lane (Guide mode, hybrid fallback, or when app has no accessible controls)
                     frame = self.capturer.capture(force=True)
                     assert frame is not None
-                    if len(elements) == 0 and not web:
+                    if len(elements) == 0 and not web and not shielded_front:
                         if self.agent_desktop.available and not self.fake and not use_tree_only:
                             elements = self.agent_desktop.snapshot(
                                 app_name=target_app_filter,
@@ -745,6 +1200,10 @@ class BrainAgent:
                         extra_inspect_frame = None
                     force_vision = False
 
+                if self.config.record_frames and frame.jpeg:
+                    if rel_frame := telemetry.save_frame(turn, frame.jpeg):
+                        telemetry.record("frame", turn=turn, frame_file=rel_frame, width=frame.width, height=frame.height)
+
                 obs_ms = (time.perf_counter() - t_obs0) * 1000.0
                 active_app = elements.app_name or active_app or ("" if self.fake else _work_app_name())
                 app_notes = (
@@ -757,8 +1216,14 @@ class BrainAgent:
                     has_elements=len(elements) > 0,
                     language=self.config.stt_language,
                 )
+                effective_task = (
+                    f"{task_text}\n\n[LATEST USER STEERING — follow this immediately, overriding earlier steps]: "
+                    + " | ".join(steer_notes)
+                    if steer_notes
+                    else task_text
+                )
                 user_ctx = build_turn_context(
-                    task=task_text,
+                    task=effective_task,
                     turn=turn,
                     frame=frame,
                     mode=effective_mode,
@@ -806,13 +1271,17 @@ class BrainAgent:
                     cur_drive: bool = drive_live,
                     cur_terminal: bool = drive_live and screen_read and is_terminal(active_app),
                 ) -> None:
-                    nonlocal failed, done_summary, turn_done, turn_saw_inspect, turn_acted, turn_needs_vision, turn_repeated, extra_inspect_frame
+                    nonlocal nudged, failed, done_summary, turn_done, turn_saw_inspect, turn_acted, turn_needs_vision, turn_repeated, extra_inspect_frame
                     unseen_terminal = False
                     while True:
                         cmd = await q.get()
                         if cmd is None:
                             return
                         if self.killswitch.stopped or self.killswitch.paused:
+                            continue
+                        if self._steer_queue:
+                            # User steered mid-turn: drop remaining stale-plan commands and re-plan immediately
+                            turn_acted = True
                             continue
                         if cmd.verb == "note":
                             notes.append(str(cmd.args.get("text") or ""))
@@ -823,13 +1292,15 @@ class BrainAgent:
                                 turn_acted = True
                                 continue
                             claim = str(cmd.args.get("text") or "Done")
+                            if _GAVE_UP.match(claim):
+                                claim = f"FAILED: {claim}"  # said in plain words instead of the agreed form
                             if "run" in verbs and not claim.upper().startswith("FAILED"):
                                 # its output was not known yet when `done` was written
                                 history.append(f"Turn {cur_turn}: done not accepted yet: read the run output above first.")
                                 turn_acted = True
                                 continue
                             if cur_before is not None and not claim.upper().startswith("FAILED"):
-                                if reason := await self._unverified(verbs, cur_before):
+                                if reason := await self._unverified(verbs, cur_before, turn=cur_turn):
                                     history.append(
                                         f"Turn {cur_turn}: done not accepted yet: {reason}. "
                                         "Check the screen: done if it worked, otherwise fix it."
@@ -837,6 +1308,16 @@ class BrainAgent:
                                     turn_acted = True
                                     continue
                             done_summary = claim
+                            gave_up = done_summary.upper().startswith("FAILED") and not declined
+                            if gave_up and cur_turn > 1 and not nudged and effective_mode != Mode.GUIDE and "captcha" not in claim.lower():
+                                # Models drop a task at the first obstacle although another way is open
+                                nudged = True
+                                history.append(
+                                    f"Turn {cur_turn}: you wrote {claim[:200]}. Look again and try another way first: keyboard, "
+                                    "a visible click, another app, run, or inspect. Only if none can work, write it again."
+                                )
+                                turn_acted = True
+                                continue
                             if done_summary.upper().startswith("FAILED"):
                                 failed = True
                                 done_summary = done_summary[6:].lstrip(" :") or "Could not complete the task."
@@ -902,28 +1383,28 @@ class BrainAgent:
                             extra_inspect_frame = inspect_f
                             turn_saw_inspect = True
 
-                dispatch_task = asyncio.create_task(_dispatcher())
+                dispatch_task = self._dispatching = asyncio.create_task(_dispatcher())
 
                 # Stream tokens from model with single transient-blip retry
                 for attempt in range(2):
                     try:
-                        async for chunk in self.provider.stream(
-                            messages, images=images, max_tokens=self.config.max_tokens
+                        async for chunk in _until(
+                            self.provider.stream(messages, images=images, max_tokens=self.config.max_tokens),
+                            lambda: self.killswitch.stopped or self.killswitch.paused or bool(self._steer_queue),
                         ):
-                            if self.killswitch.stopped or self.killswitch.paused:
-                                break
                             for parsed in parser.feed(chunk):
                                 if isinstance(parsed, Command):
                                     await cmd_queue.put(parsed)
                                 elif isinstance(parsed, Rejected):
                                     turn_rejected = True
                                     history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
-                        for parsed in parser.flush():
-                            if isinstance(parsed, Command):
-                                await cmd_queue.put(parsed)
-                            elif isinstance(parsed, Rejected):
-                                turn_rejected = True
-                                history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
+                        if not self._steer_queue:
+                            for parsed in parser.flush():
+                                if isinstance(parsed, Command):
+                                    await cmd_queue.put(parsed)
+                                elif isinstance(parsed, Rejected):
+                                    turn_rejected = True
+                                    history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
                         break
                     except ProviderError as exc:
                         delay = blip_delay(exc)
@@ -940,6 +1421,9 @@ class BrainAgent:
 
                 if self.killswitch.stopped or self.killswitch.paused:
                     break
+                if self._steer_queue:
+                    force_vision = True
+                    continue
                 if turn_done:
                     pending_error = ""
                     break
@@ -950,11 +1434,25 @@ class BrainAgent:
                     done_summary = done_summary or "Guide shown on screen."
                     break
                 if not turn_acted and not turn_saw_inspect:
-                    if parser.prose:
-                        done_summary = " ".join(parser.prose[:3])
-                    else:
-                        done_summary = "Model returned no further commands."
-                    break
+                    # Words instead of commands: nothing happened, so this must never count as done
+                    said = " ".join(parser.prose[:3])[:300]
+                    empty_turns += 1
+                    if empty_turns > 2:
+                        failed = True
+                        done_summary = f"The model stopped without finishing. It said: {said}" if said else (
+                            "The model stopped without finishing: its replies held no usable command."
+                        )
+                        break
+                    self._emit_log(cb, f"[no command] {said or (history[-1][:160] if turn_rejected else 'empty reply')}; asking again")
+                    history.append(
+                        "Your last reply held no valid command line, so NOTHING was done"
+                        + (f" (you wrote: {said})" if said and not turn_rejected else "")
+                        + ". Reply with command lines only, starting now. They are plain text that Skydive runs for you. "
+                        'If the task is finished write done "summary"; if it cannot be done write done "FAILED: reason".'
+                    )
+                    force_vision = True
+                    continue
+                empty_turns = 0
                 # Give Ubuntu app a moment to repaint before capturing next turn's frame
                 if effective_mode == Mode.DRY_RUN or self.fake:
                     continue
@@ -1053,12 +1551,14 @@ class BrainAgent:
         history: list[Message] | None = None,
         attach_screen: bool = False,
         callbacks: RunCallbacks | None = None,
+        keep_stop: bool = False,
     ) -> RunResult:
         """Pure ChatGPT/Gemini-style streaming conversation with optional live Ubuntu screen context."""
         cb = callbacks or RunCallbacks()
         if reply := self._memory_reply(prompt, cb):
             return reply
-        self.killswitch.reset()
+        if not keep_stop:
+            self.killswitch.reset()
         self._task_seq += 1
         task_item = TaskItem(id=self._task_seq, text=prompt, mode=Mode.GUIDE)
         self.tasks[task_item.id] = task_item
@@ -1094,9 +1594,10 @@ class BrainAgent:
 
         chunks: list[str] = []
         try:
-            async for delta in self.provider.stream(msgs, images=images, max_tokens=max(1024, self.config.max_tokens)):
-                if self.killswitch.stopped:
-                    break
+            async for delta in _until(
+                self.provider.stream(msgs, images=images, max_tokens=max(1024, self.config.max_tokens)),
+                lambda: self.killswitch.stopped,
+            ):
                 chunks.append(delta)
                 if cb.on_token:
                     try:

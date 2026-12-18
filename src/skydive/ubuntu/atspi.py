@@ -14,17 +14,20 @@ Security invariants:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
 
 from ..types import ElementTable, UIElement
+from . import shell_ext
 from .apps import list_running_windows
+from .env import is_wayland
 
 SYSTEM_PYTHON = "/usr/bin/python3"
 
 _WALK_SCRIPT = r"""
-import json, sys
+import json, sys, time
 try:
     import gi
     gi.require_version('Atspi', '2.0')
@@ -51,6 +54,8 @@ elements = []
 next_id = 1
 app_found_name = ""
 app_found_pid = 0
+windows = []  # title and size of each window walked, as the app itself counts them
+give_up_at = time.monotonic() + 1.8  # a huge page: what was found so far beats nothing at all
 
 def safe(fn, default=None):
     try:
@@ -60,7 +65,8 @@ def safe(fn, default=None):
 
 def walk(node, path, app_name, pid, dialog_ctx, ancestor_name, depth):
     global next_id
-    if len(elements) >= max_items or depth > 14 or node is None:
+    # Plain GNOME apps nest their buttons up to 28 levels deep
+    if len(elements) >= max_items or depth > 40 or node is None or time.monotonic() > give_up_at:
         return
     role = (safe(node.get_role_name, "") or "").lower()
     name = (safe(node.get_name, "") or "").strip()
@@ -80,6 +86,11 @@ def walk(node, path, app_name, pid, dialog_ctx, ancestor_name, depth):
     else:
         enabled = True
         focused = False
+
+    if depth == 1:
+        comp = safe(node.get_component_iface)
+        ext = safe(lambda: comp.get_extents(Atspi.CoordType.WINDOW)) if comp else None
+        windows.append([name, int(ext.width) if ext else 0, int(ext.height) if ext else 0])
 
     cur_dialog = dialog_ctx
     if role in DIALOG_ROLES and name:
@@ -125,9 +136,12 @@ def walk(node, path, app_name, pid, dialog_ctx, ancestor_name, depth):
                 "width": w,
                 "height": h,
                 "win_relative": win_relative,
+                "window": len(windows) - 1,
                 "enabled": enabled,
                 "focused": focused,
                 "is_password": is_pw,
+                "single_line": bool(states and states.contains(Atspi.StateType.SINGLE_LINE))
+                or ("text" in role and "activate" in actions),  # GTK 4 does not set the state
                 "dialog": cur_dialog,
                 "ancestor": cur_ancestor if not name else "",
                 "actions": actions,
@@ -173,7 +187,7 @@ for ai in range(n_apps):
     if target_app or target_pid or elements:
         break
 
-print(json.dumps({"app_name": app_found_name, "pid": app_found_pid, "elements": elements}))
+print(json.dumps({"app_name": app_found_name, "pid": app_found_pid, "elements": elements, "windows": windows}))
 """
 
 _ACT_SCRIPT = r"""
@@ -204,12 +218,16 @@ if not path:
     print(json.dumps({"ok": False, "error": "empty element path", "stale": True}))
     sys.exit(0)
 
+def pid_of(app):
+    return int(safe(app.get_process_id, 0) or 0) if app is not None else 0
+
 node = safe(lambda: desktop.get_child_at_index(path[0]))
+if expected_pid and pid_of(node) != expected_pid:
+    # The list of apps moves when any other app starts or ends
+    apps = [safe(lambda i=i: desktop.get_child_at_index(i)) for i in range(safe(desktop.get_child_count, 0) or 0)]
+    node = next((a for a in apps if pid_of(a) == expected_pid), None)
 if node is None:
     print(json.dumps({"ok": False, "error": "app not found", "stale": True}))
-    sys.exit(0)
-if expected_pid and int(safe(node.get_process_id, 0) or 0) != expected_pid:
-    print(json.dumps({"ok": False, "error": "app pid changed", "stale": True}))
     sys.exit(0)
 
 for idx in path[1:]:
@@ -261,6 +279,42 @@ elif action_kind == "type":
 else:
     print(json.dumps({"ok": False, "error": f"unknown action {action_kind}"}))
 """
+
+
+def window_origin_wayland(pid: int, title: str = "", size: tuple[int, int] = (0, 0)) -> tuple[int, int] | None:
+    """Where on the screen the app counts its positions from.
+
+    GTK 3 counts from the invisible shadow around the window. GTK 4 counts from the window that the user sees,
+    and then its own idea of the window's size is the visible one.
+    """
+    mine = [w for w in (shell_ext.list_windows() if shell_ext.available() else []) if w["pid"] == pid]
+    if not mine:
+        return None
+    # Window titles often add the app's name to what the app itself calls the window
+    mine.sort(key=lambda w: (not (title and w["title"].startswith(title)), not w["active"]))
+    win = mine[0]
+    if size[0] and abs(win["width"] - size[0]) <= 2 and abs(win["height"] - size[1]) <= 2:
+        return win["x"], win["y"]
+    return win["buffer_x"], win["buffer_y"]
+
+
+def _drop_wrappers(raw: list[dict]) -> list[dict]:
+    """A GTK 4 menu button is a button inside a button of the same name; only the inner one can be pressed."""
+    out: list[dict] = []
+    for el in raw:
+        last = out[-1] if out else None
+        if (
+            last
+            and not last.get("actions")
+            and last.get("title") == el.get("title") != ""
+            and len(el.get("path") or []) > len(last["path"])
+            and el["path"][: len(last["path"])] == last["path"]
+        ):
+            out.pop()
+        out.append(el)
+    for i, el in enumerate(out, start=1):
+        el["id"] = i
+    return out
 
 
 class AtspiBridge:
@@ -333,9 +387,13 @@ class AtspiBridge:
 
         found_pid = int(data.get("pid") or 0)
         # If any GTK4 element reported window-relative coordinates, map to real X11 screen origin!
-        win_origin = (0, 0)
-        raw_elements = data.get("elements") or []
-        if found_pid and any(r.get("win_relative") for r in raw_elements):
+        win_origin: tuple[int, int] | None = None
+        raw_elements = _drop_wrappers(data.get("elements") or [])
+        wayland = is_wayland()  # there, apps do not know where on the screen they are
+        origins: list[tuple[int, int] | None] = []
+        if wayland:
+            origins = [window_origin_wayland(found_pid, t, (w, h)) for t, w, h in data.get("windows") or []]
+        elif found_pid and any(r.get("win_relative") for r in raw_elements):
             for w in list_running_windows():
                 if w.pid == found_pid:
                     win_origin = (w.x, w.y)
@@ -343,7 +401,12 @@ class AtspiBridge:
 
         elements: dict[int, UIElement] = {}
         for raw in raw_elements:
-            ox, oy = win_origin if raw.get("win_relative") else (0, 0)
+            if wayland:
+                idx = raw.get("window", -1)
+                win_origin = origins[idx] if 0 <= idx < len(origins) else None
+            ox, oy = (win_origin or (0, 0)) if wayland or raw.get("win_relative") else (0, 0)
+            # Without a known window position, no position is better than a wrong one to click on
+            placed = win_origin is not None or not wayland
             el = UIElement(
                 id=int(raw["id"]),
                 role=str(raw.get("role") or ""),
@@ -351,11 +414,12 @@ class AtspiBridge:
                 help_text=str(raw.get("help") or ""),
                 x=int(raw.get("x") or 0) + ox,
                 y=int(raw.get("y") or 0) + oy,
-                width=int(raw.get("width") or 0),
-                height=int(raw.get("height") or 0),
+                width=int(raw.get("width") or 0) if placed else 0,
+                height=int(raw.get("height") or 0) if placed else 0,
                 enabled=bool(raw.get("enabled", True)),
                 focused=bool(raw.get("focused", False)),
                 is_password=bool(raw.get("is_password", False)),
+                single_line=bool(raw.get("single_line", False)),
                 dialog=str(raw.get("dialog") or ""),
                 ancestor=str(raw.get("ancestor") or ""),
                 actions=list(raw.get("actions") or []),
@@ -372,6 +436,25 @@ class AtspiBridge:
             table_id=self._table_seq,
             captured_at=time.time(),
         )
+
+    def twin(self, el: UIElement) -> UIElement | None:
+        """The same control as agent-desktop's `el`, which lacks positions and some actions in GTK 4 apps."""
+        if self.fake or not el.pid or not el.title:
+            return None
+        found = [e for e in self.snapshot(pid=el.pid, max_elements=300).elements.values() if e.title == el.title]
+        kinds = {
+            "checkbox": "check box", "radiobutton": "radio button", "button": "button", "option": "list item",
+            "textfield": "text", "combobox": "combo box", "link": "link", "tab": "page tab", "menuitem": "menu item",
+            "cell": "table cell", "row": "table row", "togglebutton": "toggle button", "switch": "toggle button",
+            "incrementor": "spin button", "slider": "slider",
+        }  # fmt: skip
+        kind = kinds.get(re.sub(r"[^a-z]", "", el.role.lower()), "")
+        found = [e for e in found if kind and (kind in e.role or (kind == "text" and e.role == "entry"))]
+        if not found:
+            return None
+        # A file in a list is a cell inside a cell; two separate controls of the same name cannot be told apart
+        near = all(abs(e.center[0] - found[0].center[0]) + abs(e.center[1] - found[0].center[1]) < 24 for e in found)
+        return found[0] if near else None
 
     def perform(self, el: UIElement, action: str, *, text: str = "") -> tuple[bool, str, bool]:
         """Run an AT-SPI2 action on `el`. Returns (ok, error, stale_target)."""

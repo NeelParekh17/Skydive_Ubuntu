@@ -25,7 +25,18 @@ VENDOR_KEY_ENVS: dict[str, str] = {
 }
 
 KEYLESS_VENDORS = frozenset(
-    {"fake", "agy", "antigravity", "ollama", "lmstudio", "vllm", "openai-compatible", "whisper-local"}
+    {
+        "fake",
+        "agy",
+        "antigravity",
+        "chatgpt",
+        "codex",
+        "ollama",
+        "lmstudio",
+        "vllm",
+        "openai-compatible",
+        "whisper-local",
+    }
 )
 
 # Token shape patterns redacted from all logs, errors, and UI diagnostics

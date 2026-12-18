@@ -18,11 +18,13 @@ class OnboardingWizard(QtWidgets.QDialog):
         config: Config,
         *,
         on_try_demo: Callable[[], None] | None = None,
+        on_open_sandbox: Callable[[], None] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self._on_try_demo = on_try_demo
+        self._on_open_sandbox = on_open_sandbox
         self.setWindowTitle("Welcome to Skydive Ubuntu")
         self.setStyleSheet(DARK_QSS)
         self.resize(560, 440)
@@ -64,17 +66,22 @@ class OnboardingWizard(QtWidgets.QDialog):
         lay.addWidget(t)
 
         desc = QtWidgets.QLabel(
-            "Skydive Ubuntu is an open-source, model-agnostic voice and screen agent for Ubuntu Linux.\n\n"
-            "• Works with any model: Gemini, Anthropic Claude, OpenAI, OpenRouter, DeepSeek, or local Ollama.\n"
-            "• Four safe modes: Dry-run, Background (AT-SPI2), Drive, and Guide (draws on screen, never clicks).\n"
-            "• Enforced safety gate: always asks before sending, deleting, paying, or entering passwords.\n"
-            "• Press Esc twice at any moment to stop everything immediately."
+            "Skydive Ubuntu is an open-source, model-agnostic voice and screen agent for Ubuntu Linux (X11 & GNOME Wayland).\n\n"
+            "• Works with any model: Antigravity (`agy`), ChatGPT/Codex CLI, Gemini, Claude, OpenAI, OpenRouter, DeepSeek, or local Ollama.\n"
+            "• Four safe modes: Background (AT-SPI2, default), Guide (draws on screen, never clicks), Dry-run, and Drive.\n"
+            "• Code-enforced SafetyGate & Privacy Shield: asks before sending, deleting, paying, closing, or running risky commands, and hides password managers automatically.\n"
+            "• Emergency stop at any moment: Esc twice on X11, or Ctrl+Shift+Esc on GNOME Wayland."
         )
         desc.setWordWrap(True)
         lay.addWidget(desc)
 
+        if self._on_open_sandbox:
+            btn_sb = QtWidgets.QPushButton("Open Offline Practice Sandbox (zero key, zero risk)")
+            btn_sb.setObjectName("Primary")
+            btn_sb.clicked.connect(self._on_open_sandbox)
+            lay.addWidget(btn_sb)
         if self._on_try_demo:
-            btn_demo = QtWidgets.QPushButton("See it work first (Offline Dry-Run Demo — no key needed)")
+            btn_demo = QtWidgets.QPushButton("Run Offline Dry-Run Check")
             btn_demo.clicked.connect(self._on_try_demo)
             lay.addWidget(btn_demo)
         lay.addStretch()
@@ -132,14 +139,28 @@ class OnboardingWizard(QtWidgets.QDialog):
         lay.addWidget(t)
 
         d = collect_diagnostics()
+        from ..ubuntu import shell_ext
+
+        if d.session_type == "wayland":
+            input_line = (
+                f"Wayland Portal + GNOME Extension: "
+                f"{'Ready' if shell_ext.available(recheck=True) else 'Run `skydive setup wayland` for shortcuts & windows'}"
+            )
+            stop_hint = "Press Ctrl+Shift+Esc at any time for an instant emergency stop."
+        else:
+            input_line = (
+                f"Input Backend (XTest/xdotool): "
+                f"{'Ready' if (d.xtest_ok or d.tools.get('xdotool')) else 'Limited'}"
+            )
+            stop_hint = "Press Esc twice at any time for an instant emergency stop."
         summary = (
             f"OS: {d.os_name} ({d.session_type})\n"
-            f"Screen Capture: {'Ready' if d.monitors else 'Check display'}\n"
-            f"Input Backend (XTest/xdotool): {'Ready' if (d.xtest_ok or d.tools.get('xdotool')) else 'Limited'}\n"
+            f"Screen Capture: {'Ready' if (d.monitors or d.session_type == 'wayland') else 'Check display'}\n"
+            f"{input_line}\n"
             f"AT-SPI2 Accessibility: {'Ready' if d.atspi_ok else 'Unavailable'} ({d.atspi_apps} apps)\n"
             f"Microphone (PipeWire): {'Ready' if d.mic_sources else 'No mic detected'}\n\n"
             f"Hold {self.config.talk_shortcut} from any app to speak, or click the top-bar tray icon to type.\n"
-            "Press Esc twice at any time for an instant emergency stop."
+            f"{stop_hint}"
         )
         lbl = QtWidgets.QLabel(summary)
         lbl.setWordWrap(True)
@@ -151,7 +172,7 @@ class OnboardingWizard(QtWidgets.QDialog):
         idx = self.stack.currentIndex()
         self.lbl_step.setText(f"Step {idx + 1} of 4")
         self.btn_back.setEnabled(idx > 0)
-        self.btn_next.setText("Finish & Launch" if idx == 3 else "Next")
+        self.btn_next.setText("Finish && Launch" if idx == 3 else "Next")
 
     def _prev(self) -> None:
         self.stack.setCurrentIndex(max(0, self.stack.currentIndex() - 1))

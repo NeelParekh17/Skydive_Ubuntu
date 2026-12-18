@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "workflows": [
+    {
+      "name": "Ubuntu System Check",
+      "triggers": ["system check", "check system health", "ubuntu health check"],
+      "ask_if_missing": [],
+      "defaults": {
+        "mode": "background"
+      },
+      "steps": [
+        "Run df -h / /home and free -h via background shell",
+        "Check failed systemd services with systemctl --failed --no-pager",
+        "Summarize disk usage, memory headroom, and any failed units concisely"
+      ],
+      "notes": [
+        "Read-only check only; never restart or stop services without explicit confirmation."
+      ]
+    }
+  ]
+}

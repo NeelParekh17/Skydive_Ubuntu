@@ -102,6 +102,7 @@ class UIElement:
     checked: bool | None = None
     expanded: bool | None = None
     is_password: bool = False
+    single_line: bool = False
     dialog: str = ""
     ancestor: str = ""
     surface: str = ""
@@ -209,6 +210,8 @@ class UIElement:
             parts.append("[selected]")
         if self.checked is True:
             parts.append("[checked]")
+        elif self.checked is False and ("check" in self.role.lower() or "radio" in self.role.lower()):
+            parts.append("[not checked]")
         if self.expanded is True:
             parts.append("[expanded]")
         if self.surface == "menu":
@@ -364,7 +367,7 @@ class ExecResult:
 
 @dataclass
 class OverlayShape:
-    kind: str  # point | box | circle | arrow | highlight | step | label | answer | clear
+    kind: str  # number | point | box | circle | arrow | highlight | step | label | answer | clear
     x: int = 0
     y: int = 0
     w: int = 0

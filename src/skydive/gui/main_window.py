@@ -15,6 +15,8 @@ from typing import Callable
 from ..chat_store import ChatMessage, ChatStore, ChatThread
 from ..config import Config
 from ..types import CompanionState, Mode, TaskStep
+from ..audio.handsfree import is_stop
+from ..ubuntu.env import stop_shortcut
 from .model_browser import ModelBrowserDialog
 from .qt_compat import (
     AlignCenter,
@@ -570,7 +572,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self.btn_stop.setObjectName("CircleStop")
         self.btn_stop.setIcon(make_icon("stop", "#FFFFFF", 14))
         self.btn_stop.setFixedSize(34, 34)
-        self.btn_stop.setToolTip("Stop (Esc ×2)")
+        self.btn_stop.setToolTip(f"Stop ({stop_shortcut()})")
         self.btn_stop.setCursor(PointingHand)
         self.btn_stop.setVisible(False)
         self.btn_stop.clicked.connect(self._on_stop)
@@ -644,10 +646,10 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
     def _update_hint(self) -> None:
         shortcut = self.config.talk_shortcut.replace("+", " + ").title()
         if self.config.hands_free:
-            self.lbl_hint.setText('Say "Hey Skydive"  ·  Esc ×2 to stop')
+            self.lbl_hint.setText(f'Say "Hey Skydive"  ·  {stop_shortcut()} to stop')
             self.btn_mic.setToolTip('Voice (or say "Hey Skydive")')
         else:
-            self.lbl_hint.setText(f"Hold {shortcut} to speak  ·  Esc ×2 to stop")
+            self.lbl_hint.setText(f"Hold {shortcut} to speak  ·  {stop_shortcut()} to stop")
             self.btn_mic.setToolTip(f"Speak (or hold {shortcut})")
 
     def refresh_model_combo(self) -> None:
@@ -735,17 +737,38 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self._scroll_to_bottom()
 
     def _send_clicked(self) -> None:
-        if self._running:
-            return
         text = self.txt_input.toPlainText().strip()
-        if not text:
-            return
-        self.txt_input.clear()
-        self.submit_user_message(text)
+        if text and self.submit_user_message(text):
+            self.txt_input.clear()
 
-    def submit_user_message(self, text: str) -> None:
-        if self._running or not text.strip():
-            return
+    def _steer(self, text: str) -> bool:
+        """A message during a running task corrects that task."""
+        mode = Mode.GUIDE if self._mode_key == CHAT_MODE_KEY else Mode.parse(self._mode_key)
+        if self._on_submit_agent(text, mode) is False:
+            return False
+        if not self.current_thread.messages:
+            self._clear_canvas()
+            self.current_thread.title = text[:42] + ("…" if len(text) > 42 else "")
+        self.current_thread.messages.append(
+            ChatMessage(role="user", content=text, model=self.config.provider, mode=self._mode_key, had_screen=True)
+        )
+        # Above the answer that is still being written; a task started by voice or in the compact bar has none here
+        at = self.chat_lay.count() - 1 if self._active_bubble is None else self.chat_lay.indexOf(self._active_bubble)
+        self.chat_lay.insertWidget(
+            at, MessageBubble("user", text, mode=self._mode_key, had_screen=True)
+        )
+        self._scroll_to_bottom()
+        return True
+
+    def submit_user_message(self, text: str) -> bool:
+        """False when the message could not be used now, so the caller can keep the text."""
+        if not text.strip():
+            return False
+        if is_stop(text):
+            self._on_stop()
+            return True
+        if self._running:
+            return self._steer(text)
         if not self.current_thread.messages:
             self._clear_canvas()
             self.current_thread.title = text[:42] + ("…" if len(text) > 42 else "")
@@ -769,9 +792,8 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self._scroll_to_bottom()
 
         if self._mode_key == CHAT_MODE_KEY:
-            self._on_submit_chat(text, self.current_thread.messages[:-1], self._attach_screen)
-        else:
-            self._on_submit_agent(text, Mode.parse(self._mode_key))
+            return self._on_submit_chat(text, self.current_thread.messages[:-1], self._attach_screen) is not False
+        return self._on_submit_agent(text, Mode.parse(self._mode_key)) is not False
 
     # ------------------------------------------------------------------ Live streaming updates
     def on_token(self, chunk: str) -> None:
@@ -805,6 +827,11 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
             steps_saved = list(self._active_bubble._steps)
         else:
             steps_saved = []
+            if self.current_thread.messages:  # this conversation is on screen: show what it now also stores
+                self.chat_lay.insertWidget(
+                    self.chat_lay.count() - 1,
+                    MessageBubble("assistant", final_text or "Done.", model=self.config.provider, mode=self._mode_key),
+                )
 
         self.current_thread.messages.append(
             ChatMessage(
@@ -828,10 +855,11 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self.chat_lay.insertWidget(self.chat_lay.count() - 1, bubble)
         self._scroll_to_bottom()
 
-    def set_running(self, running: bool) -> None:
+    def set_running(self, running: bool, *, can_steer: bool = True) -> None:
         self._running = running
         self.btn_stop.setVisible(running)
-        self.btn_send.setVisible(not running)
+        self.btn_send.setVisible(not running or can_steer)
+        self.btn_send.setToolTip("Correct the running task" if running else "Send")
 
     def set_mic_active(self, active: bool) -> None:
         self.btn_mic.setObjectName("CircleMicActive" if active else "CircleMic")

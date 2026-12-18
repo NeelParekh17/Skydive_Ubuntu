@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "workflows": [
+    {
+      "name": "Browser Research Brief",
+      "triggers": ["research topic in browser", "browser research brief", "compare web pages"],
+      "ask_if_missing": ["topic or URLs"],
+      "defaults": {
+        "browser": "Firefox"
+      },
+      "steps": [
+        "Open the requested URL or search query in the browser",
+        "Read the visible content via CDP or screenshot without moving the user's cursor when possible",
+        "Summarize key findings with direct source titles in the Answer Card"
+      ],
+      "notes": [
+        "Never log into accounts, enter credentials, or submit forms without explicit user approval."
+      ]
+    }
+  ]
+}

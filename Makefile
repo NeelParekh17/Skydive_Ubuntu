@@ -2,7 +2,7 @@ VENV := .venv
 PY := $(VENV)/bin/python
 SKYDIVE := $(VENV)/bin/skydive
 
-.PHONY: setup setup-qt5 gui demo doctor test lint clean install-desktop
+.PHONY: setup setup-qt5 gui demo doctor bench sandbox test lint deb clean install-desktop
 
 setup:
 	uv venv --python 3.12 $(VENV)
@@ -18,8 +18,17 @@ gui:
 demo:
 	$(SKYDIVE) demo
 
+sandbox:
+	$(SKYDIVE) sandbox
+
 doctor:
 	$(SKYDIVE) doctor
+
+bench:
+	$(SKYDIVE) bench --json
+
+deb:
+	bash scripts/build-deb.sh
 
 test:
 	$(VENV)/bin/pytest

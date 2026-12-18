@@ -27,9 +27,70 @@ def compute_rms_level(pcm: bytes) -> float:
     return min(1.0, rms * 5.0)
 
 
-def _recorder_command() -> list[str]:
+def _echo_cancel_device(kind: str) -> str | None:
+    if not shutil.which("pactl"):
+        return None
+    try:
+        out = subprocess.check_output(["pactl", "list", "short", kind], text=True, timeout=1.5)
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            name = parts[1]
+            low = name.lower()
+            if ("echo" in low or "aec" in low) and not name.endswith(".monitor"):
+                return name
+    return None
+
+
+def echo_cancel_source() -> str | None:
+    """Return an active PipeWire/PulseAudio echo-cancelled input source name if loaded."""
+    return _echo_cancel_device("sources")
+
+
+def echo_cancel_sink() -> str | None:
+    """The output that goes with it. Only sound played there is removed from the microphone."""
+    return _echo_cancel_device("sinks")
+
+
+def load_echo_cancel_module() -> str:
+    """Load PipeWire/PulseAudio WebRTC `module-echo-cancel` on demand. Returns module ID or ''."""
+    if echo_cancel_source() or not shutil.which("pactl"):
+        return ""
+    try:
+        res = subprocess.run(
+            [
+                "pactl",
+                "load-module",
+                "module-echo-cancel",
+                "aec_method=webrtc",
+                "source_name=skydive-echo-cancel-source",
+                "sink_name=skydive-echo-cancel-sink",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def unload_echo_cancel_module(module_id: str) -> None:
+    if not module_id or not shutil.which("pactl"):
+        return
+    try:
+        subprocess.run(["pactl", "unload-module", module_id], capture_output=True, timeout=2.0)
+    except Exception:
+        pass
+
+
+def _recorder_command(*, echo_cancel: bool = False) -> list[str]:
     if shutil.which("parecord"):
-        return [
+        cmd = [
             "parecord",
             "--raw",
             f"--rate={SAMPLE_RATE}",
@@ -37,6 +98,12 @@ def _recorder_command() -> list[str]:
             f"--channels={CHANNELS}",
             "--latency-msec=40",
         ]
+        if echo_cancel:
+            if src := echo_cancel_source():
+                cmd.append(f"--device={src}")
+            else:
+                cmd.append("--property=filter.want=echo-cancel")
+        return cmd
     if shutil.which("arecord"):
         return [
             "arecord",

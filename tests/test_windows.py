@@ -37,6 +37,8 @@ def desktop(monkeypatch, tmp_path):
         (home / "Desktop/Personal_Projects" / name).mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     log = {"windows": [REA, PROJECTS, CLAUDE, IDE, FIREFOX, FILES, ICONS], "focused": [], "launched": [], "home": home}
     log["stubborn"] = set()
 

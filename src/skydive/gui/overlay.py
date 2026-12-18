@@ -75,11 +75,23 @@ class CompanionOverlay(QtWidgets.QWidget):
         self._trail: list[tuple[float, float]] = []
         self._shapes: list[OverlayShape] = []
         self._phase = 0.0
+        self._capture_hidden = False
 
         self._fit_screen()
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(33)  # ~30 FPS smooth animation
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        # On native Qt Wayland, QWindow.setMask() controls the wl_surface input region
+        # without clipping painting. Note: Qt ignores an empty QRegion(), so a 1x1 corner
+        # region makes the rest of the full-screen overlay truly click-through.
+        app = QtWidgets.QApplication.instance()
+        if app is not None and "wayland" in (app.platformName() or "").lower():
+            wh = self.windowHandle()
+            if wh is not None:
+                wh.setMask(QtGui.QRegion(0, 0, 1, 1))
 
     def _fit_screen(self) -> None:
         app = QtWidgets.QApplication.instance()
@@ -134,12 +146,21 @@ class CompanionOverlay(QtWidgets.QWidget):
         if shape.kind == "answer":
             return  # Handled by AnswerCardWindow
         self._shapes.append(shape)
-        if len(self._shapes) > 24:
-            self._shapes = self._shapes[-24:]
+        cap = 90 if shape.kind == "number" else 24
+        if len(self._shapes) > cap:
+            self._shapes = self._shapes[-cap:]
         if not self.isVisible():
             self._fit_screen()
             self.show()
         self.update()
+
+    def set_capture_hidden(self, hidden: bool) -> bool:
+        """Temporarily hide overlay during screenshot capture so it never pollutes frames.
+        True if something was drawn, so that the caller must wait until the desktop has removed it."""
+        # An empty picture instead of hide(): GNOME would fade the window out and in on every screenshot
+        self._capture_hidden = hidden
+        self.repaint()
+        return self.isVisible() and (self._visible_companion or bool(self._shapes))
 
     def clear_shapes(self) -> None:
         self._shapes.clear()
@@ -174,6 +195,8 @@ class CompanionOverlay(QtWidgets.QWidget):
             self.update()
 
     def paintEvent(self, _event) -> None:
+        if self._capture_hidden:
+            return  # the translucent background is already cleared
         p = QtGui.QPainter(self)
         p.setRenderHint(Antialiasing, True)
         origin = self.mapToGlobal(QtCore.QPoint(0, 0))  # everything below is in screen coordinates
@@ -244,6 +267,29 @@ class CompanionOverlay(QtWidgets.QWidget):
                 p.drawText(QtCore.QRectF(s.x - 16, s.y - 16, 32, 32), Qt.AlignCenter, str(s.step_num))
                 if s.label:
                     self._draw_pill_label(p, s.x + 22, s.y - 12, s.label, col, alpha)
+
+            elif s.kind == "number":
+                rect = QtCore.QRectF(s.x, s.y, max(8, s.w), max(8, s.h))
+                border = QtGui.QColor("#38BDF8")
+                border.setAlphaF(alpha * 0.85)
+                p.setPen(QtGui.QPen(border, 1.5, DashLine))
+                p.setBrush(QtGui.QColor(56, 189, 248, int(24 * alpha)))
+                p.drawRoundedRect(rect, 6, 6)
+                tag = str(s.step_num)
+                font = QtGui.QFont("Ubuntu", 9)
+                font.setBold(True)
+                p.setFont(font)
+                fm = QtGui.QFontMetrics(font)
+                tw = fm.horizontalAdvance(tag) if hasattr(fm, "horizontalAdvance") else fm.width(tag)
+                bw, bh = max(20, tw + 10), fm.height() + 4
+                bx = clamp(s.x, 4, max(4, self.width() - bw - 4))
+                by = clamp(s.y - bh // 2, 4, max(4, self.height() - bh - 4))
+                badge = QtCore.QRectF(bx, by, bw, bh)
+                p.setPen(QtGui.QPen(QtGui.QColor("#0B0E14"), 1.2))
+                p.setBrush(QtGui.QColor("#F97316"))
+                p.drawRoundedRect(badge, 5, 5)
+                p.setPen(QtGui.QColor("#0B0E14"))
+                p.drawText(badge, Qt.AlignCenter, tag)
 
             elif s.kind in ("label", "point"):
                 if s.kind == "point":
@@ -390,6 +436,7 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
 
         self._callback: Callable[[bool], None] | None = None
         self._remaining = 30
+        self._paused_hover = False
         self._countdown = QtCore.QTimer(self)
         self._countdown.timeout.connect(self._tick)
 
@@ -411,6 +458,14 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
         self.lbl_cmd.setTextFormat(QtCore.Qt.PlainText)  # show commands literally, never as HTML
         self.lbl_cmd.setStyleSheet("font-family: monospace; color: #FDE68A; font-size: 13px;")
         lay.addWidget(self.lbl_cmd)
+
+        self.lbl_preview = QtWidgets.QLabel("")
+        self.lbl_preview.setAlignment(Qt.AlignCenter)
+        self.lbl_preview.setStyleSheet(
+            "QLabel { background: #0C0C0E; border: 1px solid #27272A; border-radius: 8px; padding: 4px; }"
+        )
+        self.lbl_preview.hide()
+        lay.addWidget(self.lbl_preview)
 
         self.lbl_reason = QtWidgets.QLabel("")
         self.lbl_reason.setObjectName("Subtitle")
@@ -440,25 +495,67 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
         lay.addLayout(btns)
         outer.addWidget(card)
 
-    def ask(self, command_desc: str, reason: str, callback: Callable[[bool], None], timeout_s: int = 30) -> None:
+    def ask(
+        self,
+        command_desc: str,
+        reason: str,
+        callback: Callable[[bool], None],
+        timeout_s: int = 30,
+        *,
+        anchor: tuple[int, int, int, int] | None = None,
+        preview: bytes = b"",
+    ) -> None:
         self._callback = callback
         self._remaining = timeout_s
+        self._paused_hover = False
         self.lbl_cmd.setText(command_desc)
         self.lbl_reason.setText(f"Safety check: {reason}")
+        if preview:
+            pix = QtGui.QPixmap()
+            if pix.loadFromData(preview):
+                self.lbl_preview.setPixmap(pix)
+                self.lbl_preview.show()
+            else:
+                self.lbl_preview.hide()
+        else:
+            self.lbl_preview.clear()
+            self.lbl_preview.hide()
         self.progress.setRange(0, timeout_s)
         self.progress.setValue(timeout_s)
-        self.lbl_timer.setText(f"Auto-cancels in {timeout_s}s")
+        self.lbl_timer.setText(f"Auto-cancels in {timeout_s}s (hover to pause)")
         self.adjustSize()
 
-        app = QtWidgets.QApplication.instance()
-        if app and app.primaryScreen():
-            geo = app.primaryScreen().availableGeometry()
-            self.move(geo.center().x() - self.width() // 2, geo.top() + 56)
-
+        self._place_pill(anchor)
         self._countdown.start(1000)
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _place_pill(self, anchor: tuple[int, int, int, int] | None) -> None:
+        app = QtWidgets.QApplication.instance()
+        if not app:
+            return
+        if anchor is not None:
+            ax, ay, aw, ah = anchor
+            cx, cy = ax + aw // 2, ay + ah // 2
+            screen = None
+            for sc in QtWidgets.QApplication.screens():
+                if sc.geometry().contains(cx, cy):
+                    screen = sc
+                    break
+            screen = screen or app.primaryScreen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                area = (float(geo.left()), float(geo.top()), float(geo.right()), float(geo.bottom()))
+                below_y = ay + ah + 14
+                above_y = ay - self.height() - 14
+                want_y = below_y if below_y + self.height() <= geo.bottom() - 8 else above_y
+                px, py = place_label(cx - self.width() // 2, want_y, self.width(), self.height(), area)
+                self.move(int(px), int(py))
+                return
+        if app.primaryScreen():
+            geo = app.primaryScreen().availableGeometry()
+            self.move(geo.center().x() - self.width() // 2, geo.top() + 56)
 
     @property
     def waiting(self) -> bool:
@@ -469,10 +566,24 @@ class ConfirmationPillWindow(QtWidgets.QWidget):
         if self.waiting:
             self._resolve(approved)
 
+    def enterEvent(self, event) -> None:
+        self._paused_hover = True
+        if self.waiting:
+            self.lbl_timer.setText(f"Paused while hovering ({self._remaining}s left)")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._paused_hover = False
+        if self.waiting:
+            self.lbl_timer.setText(f"Auto-cancels in {self._remaining}s (hover to pause)")
+        super().leaveEvent(event)
+
     def _tick(self) -> None:
+        if self._paused_hover:
+            return
         self._remaining -= 1
         self.progress.setValue(max(0, self._remaining))
-        self.lbl_timer.setText(f"Auto-cancels in {self._remaining}s")
+        self.lbl_timer.setText(f"Auto-cancels in {self._remaining}s (hover to pause)")
         if self._remaining <= 0:
             self._resolve(False)
 

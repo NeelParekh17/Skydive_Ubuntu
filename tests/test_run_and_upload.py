@@ -14,7 +14,7 @@ from skydive.config import Config
 from skydive.memory import MemoryStore
 from skydive.providers.fake import FakeProvider
 from skydive.safety.gate import SafetyGate
-from skydive.types import Mode
+from skydive.types import Frame, Mode
 from skydive.ubuntu import github
 from skydive.ubuntu.shell import is_read_only, run_shell
 
@@ -146,13 +146,16 @@ async def test_gate_for_run_upload_and_terminals(confirmations, risky):
     assert await decide("press return", in_terminal=True) == risky
 
 
-def test_never_asks_by_default_but_other_programs_are_checked():
+def test_asks_by_default_and_other_programs_are_always_checked():
     from skydive.server.ws import BrainWebSocketServer
 
-    cfg = Config(provider="fake:demo")
-    assert BrainAgent(cfg, fake=True).safety.confirmations is False
-    assert BrainWebSocketServer(cfg, fake=True).agent.safety.confirmations is True
-    assert cfg.confirmations is False  # the caller's settings are untouched
+    cfg_default = Config(provider="fake:demo")
+    assert BrainAgent(cfg_default, fake=True).safety.confirmations is True
+
+    cfg_off = Config(provider="fake:demo", confirmations=False)
+    assert BrainAgent(cfg_off, fake=True).safety.confirmations is False
+    assert BrainWebSocketServer(cfg_off, fake=True).agent.safety.confirmations is True
+    assert cfg_off.confirmations is False  # the caller's settings are untouched
 
 
 @pytest.mark.asyncio
@@ -181,6 +184,8 @@ async def test_agent_upload_asks_with_details(home, monkeypatch, approve):
     monkeypatch.setattr(loop, "plan_upload", github.plan_upload)
     provider = FakeProvider(script=['upload "skydive ubuntu" to "skydive-ubuntu"\ndone "Uploaded."\n'])
     agent = BrainAgent(Config(provider="fake:demo", confirmations=True), provider=provider, memory=MemoryStore(None))
+    blank = Frame(jpeg=b"", width=1280, height=720)  # the test must not need a desktop
+    monkeypatch.setattr(agent.capturer, "capture", lambda **_kw: blank)
     asked = []
 
     async def confirm(_cmd, verdict):

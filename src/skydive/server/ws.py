@@ -22,6 +22,15 @@ def compute_hmac(token: str, nonce: str, role: str) -> str:
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+async def _messages(ws):
+    """Incoming messages until the client is gone, however it left."""
+    try:
+        async for raw in ws:
+            yield raw
+    except websockets.ConnectionClosed:
+        return
+
+
 class BrainWebSocketServer:
     """Exposes BrainAgent over ws://127.0.0.1:8765/v1/session for GUI, remote, or scripted clients."""
 
@@ -36,19 +45,35 @@ class BrainWebSocketServer:
         self.config = config = replace(config, confirmations=True)
         self.owner_token = owner_token or os.environ.get("SKYDIVE_OWNER_TOKEN") or ""
         self.agent = BrainAgent(config, fake=fake)
+        self._busy = False
 
     async def _handle_client(self, ws) -> None:
         session_ok = False
         pending_confirms: dict[str, asyncio.Future[bool]] = {}
         confirm_seq = 0
+        running: asyncio.Task[None] | None = None
+        outbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        async def send_all() -> None:
+            while True:
+                obj = await outbox.get()
+                try:
+                    await ws.send(json.dumps(obj, ensure_ascii=False))
+                except Exception:
+                    pass
+                finally:
+                    outbox.task_done()
+
+        def post(obj: dict[str, Any]) -> None:
+            outbox.put_nowait(obj)
 
         async def send_json(obj: dict[str, Any]) -> None:
-            try:
-                await ws.send(json.dumps(obj, ensure_ascii=False))
-            except Exception:
-                pass
+            post(obj)
 
-        async for raw in ws:
+        # One sender, so that every message arrives in order: the result of a task after its last step
+        sender = asyncio.create_task(send_all())
+
+        async for raw in _messages(ws):
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
@@ -64,6 +89,8 @@ class BrainWebSocketServer:
                     expected = compute_hmac(self.owner_token, nonce, "client")
                     if not nonce or not hmac.compare_digest(proof, expected):
                         await send_json({"type": "error", "message": "owner token verification failed"})
+                        await outbox.join()
+                        sender.cancel()
                         await ws.close(code=4003, reason="unauthorized")
                         return
                     server_proof = compute_hmac(self.owner_token, nonce, "server")
@@ -91,12 +118,22 @@ class BrainWebSocketServer:
                     fut.set_result(bool(msg.get("approved", False)))
                 continue
 
-            if kind == "stop":
+            if kind == "stop":  # an emergency stop: any trusted client may end whatever is running
                 self.agent.killswitch.trigger("Stopped via WebSocket client")
                 await send_json({"type": "stopped"})
                 continue
 
+            if kind == "steer":
+                if running is not None and not running.done():
+                    self.agent.steer(str(msg.get("text") or ""))
+                else:
+                    await send_json({"type": "error", "message": "no task is running"})
+                continue
+
             if kind == "task.run":
+                if self._busy:
+                    await send_json({"type": "error", "message": "a task is already running"})
+                    continue
                 text = str(msg.get("text") or "").strip()
                 mode = Mode.parse(str(msg.get("mode") or self.config.default_mode))
                 ev_loop = asyncio.get_running_loop()
@@ -104,18 +141,17 @@ class BrainWebSocketServer:
                 def on_state(
                     state: CompanionState, detail: str, _loop: asyncio.AbstractEventLoop = ev_loop
                 ) -> None:
-                    _loop.create_task(send_json({"type": "state", "state": state.value, "detail": detail}))
+                    _loop.call_soon_threadsafe(post, {"type": "state", "state": state.value, "detail": detail})
 
                 def on_step(step: TaskStep, _loop: asyncio.AbstractEventLoop = ev_loop) -> None:
-                    _loop.create_task(
-                        send_json(
-                            {
-                                "type": "step",
-                                "command": step.command,
-                                "status": step.status,
-                                "detail": step.detail,
-                            }
-                        )
+                    _loop.call_soon_threadsafe(
+                        post,
+                        {
+                            "type": "step",
+                            "command": step.command,
+                            "status": step.status,
+                            "detail": step.detail,
+                        },
                     )
 
                 async def on_confirm(
@@ -144,17 +180,38 @@ class BrainWebSocketServer:
                         return False
 
                 cb = RunCallbacks(on_state=on_state, on_step=on_step, on_confirm=on_confirm)
-                result = await self.agent.run(text, mode=mode, callbacks=cb)
-                await send_json(
-                    {
-                        "type": "task.result",
-                        "ok": result.ok,
-                        "summary": result.summary,
-                        "instant": result.instant,
-                        "turns": result.turns,
-                        "steps": result.steps_executed,
-                    }
-                )
+                self._busy = True
+
+                async def run_task(text: str = text, mode: Mode = mode, cb: RunCallbacks = cb) -> None:
+                    try:
+                        result = await self.agent.run(text, mode=mode, callbacks=cb)
+                    except Exception as exc:
+                        await send_json({"type": "task.result", "ok": False, "summary": f"{type(exc).__name__}: {exc}"})
+                        return
+                    finally:
+                        self._busy = False
+                    await asyncio.sleep(0)  # steps reported just now are queued first
+                    await send_json(
+                        {
+                            "type": "task.result",
+                            "ok": result.ok,
+                            "summary": result.summary,
+                            "instant": result.instant,
+                            "turns": result.turns,
+                            "steps": result.steps_executed,
+                        }
+                    )
+
+                # In the background, so that confirmations, corrections and "stop" are read while it runs
+                running = asyncio.create_task(run_task())
+
+        if running is not None and not running.done():
+            self.agent.killswitch.trigger("The client that started this task has disconnected")
+            for fut in pending_confirms.values():
+                if not fut.done():
+                    fut.set_result(False)
+            await running
+        sender.cancel()
 
     async def serve_forever(self, host: str | None = None, port: int | None = None) -> None:
         h = host or self.config.brain_host

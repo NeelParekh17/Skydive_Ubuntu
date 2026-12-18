@@ -10,11 +10,17 @@ import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Callable, Iterator
 
 from PIL import Image, ImageChops, ImageDraw
 
 from ..types import Frame
 from .env import detect_session_type
+
+
+if TYPE_CHECKING:
+    from ..safety.shield import PrivacyShield
 
 
 def _encode_jpeg(img: Image.Image, quality: int = 75) -> bytes:
@@ -65,6 +71,9 @@ def _private_window_rects_x11(app_name: str) -> list[tuple[int, int, int, int]]:
                 rects.append((win.x, win.y, win.width, win.height))
     return rects
 
+# The desktop shows a window's new content on its next picture, and the screen recording gets it after that
+OVERLAY_GONE_S = 0.12
+
 
 class ScreenCapturer:
     """Captures Ubuntu screen frames with change gating, downscaling, and Private Mode masking."""
@@ -89,6 +98,29 @@ class ScreenCapturer:
         self._ring: deque[Frame] = deque(maxlen=8)
         self._stop_event = threading.Event()
         self._bg_thread: threading.Thread | None = None
+        self.shield: PrivacyShield | None = None
+        self.last_hidden: list[str] = []
+        # Set by the GUI, whose overlay is on screen. Returns True if something was drawn there
+        self.hide_own_windows: Callable[[bool], bool] | None = None
+        self._clean_depth = 0
+        self._clean_lock = threading.Lock()
+
+    @contextmanager
+    def clean(self) -> Iterator[None]:
+        """While this is open, Skydive's own overlay is not in the picture: the model must not mistake the
+        companion for part of an app, and its movement must not look like the app reacting."""
+        with self._clean_lock:
+            self._clean_depth += 1
+            if self._clean_depth == 1 and self.hide_own_windows:
+                if self.hide_own_windows(True):
+                    time.sleep(OVERLAY_GONE_S)
+        try:
+            yield
+        finally:
+            with self._clean_lock:
+                self._clean_depth -= 1
+                if self._clean_depth == 0 and self.hide_own_windows:
+                    self.hide_own_windows(False)
 
     def set_private_app(self, app_name: str | None) -> None:
         with self._lock:
@@ -106,11 +138,20 @@ class ScreenCapturer:
             return img, 0, 0, 1280, 720
 
         session = detect_session_type()
-        if os.environ.get("DISPLAY"):
+        problem = ""
+        if session == "wayland":
+            from .portal import PortalUnavailable, shared_session
+
+            # The X11 grabber would return a black picture here, because DISPLAY only reaches XWayland
+            try:
+                return shared_session().grab()
+            except PortalUnavailable as exc:
+                problem = str(exc)
+        elif os.environ.get("DISPLAY"):
             try:
                 import mss
 
-                with mss.mss() as sct:
+                with getattr(mss, "MSS", mss.mss)() as sct:
                     idx = self.monitor_index if self.monitor_index < len(sct.monitors) else 0
                     mon = sct.monitors[idx]
                     raw = sct.grab(mon)
@@ -129,10 +170,7 @@ class ScreenCapturer:
             elif shutil.which("gnome-screenshot"):
                 subprocess.run(["gnome-screenshot", "-f", tmp_path], check=True, timeout=5, capture_output=True)
             else:
-                raise RuntimeError(
-                    "No Wayland screenshot backend found. On Wayland install `grim` (wlroots) "
-                    "or `gnome-screenshot`, or switch to Ubuntu on Xorg."
-                )
+                raise RuntimeError(problem or "no way to take a screenshot was found; run `skydive doctor`")
             img = Image.open(tmp_path).convert("RGB")
             return img, 0, 0, img.width, img.height
         finally:
@@ -141,9 +179,13 @@ class ScreenCapturer:
             except OSError:
                 pass
 
-    def capture(self, *, force: bool = True, min_diff: float = 0.008) -> Frame | None:
+    def capture(self, *, force: bool = True, min_diff: float = 0.008, clean: bool = True) -> Frame | None:
         """Capture one frame. When `force=False`, returns None if screen did not change enough."""
-        img, sx, sy, sw, sh = self._capture_raw()
+        if clean:
+            with self.clean():
+                img, sx, sy, sw, sh = self._capture_raw()
+        else:
+            img, sx, sy, sw, sh = self._capture_raw()
 
         # Private Mode (fail-closed): black out everything except the chosen app's windows
         with self._lock:
@@ -156,6 +198,11 @@ class ScreenCapturer:
                     "Refusing to fall back to whole-screen capture."
                 )
             masked = Image.new("RGB", img.size, color=(0, 0, 0))
+            fx, fy = img.width / max(1, sw), img.height / max(1, sh)  # a scaled Wayland display has more pixels
+            rects = [
+                (sx + round((rx - sx) * fx), sy + round((ry - sy) * fy), round(rw * fx), round(rh * fy))
+                for rx, ry, rw, rh in rects
+            ]
             for rx, ry, rw, rh in rects:
                 lx = max(0, rx - sx)
                 ly = max(0, ry - sy)
@@ -165,6 +212,14 @@ class ScreenCapturer:
                     crop = img.crop((lx, ly, rx2, ry2))
                     masked.paste(crop, (lx, ly))
             img = masked
+
+        if self.shield is not None and self.shield.enabled and not self.fake:
+            from .apps import list_running_windows
+
+            img, hidden = self.shield.black_out(img, (sx, sy, sw, sh), list_running_windows())
+            self.last_hidden = hidden
+        else:
+            self.last_hidden = []
 
         thumb = _thumbnail_gray(img)
         with self._lock:
@@ -194,6 +249,15 @@ class ScreenCapturer:
             self._ring.append(frame)
         return frame
 
+    def display_scale(self) -> float:
+        """Picture pixels per desktop pixel: 1.25 on a Wayland display set to 125%, always 1 on X11."""
+        if self.fake or detect_session_type() != "wayland":
+            return 1.0
+        from .portal import shared_session
+
+        session = shared_session()
+        return session.stream_size[0] / session.size[0] if session.size[0] and session.stream_size[0] else 1.0
+
     def grab(self) -> Image.Image:
         return self._capture_raw()[0]
 
@@ -205,27 +269,38 @@ class ScreenCapturer:
             return ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0)
 
         changed = diff(idle_b, after)
-        if busy := diff(idle_a, idle_b).getbbox():
+        moving = diff(idle_a, idle_b)
+        # A blinking caret sits right where the text will appear, so its surroundings must count
+        if moving.histogram()[255] > 60 and (busy := moving.getbbox()):
             box = (busy[0] - 40, busy[1] - 40, busy[2] + 40, busy[3] + 40)
             if (box[2] - box[0]) * (box[3] - box[1]) > 0.5 * after.width * after.height:
                 return True  # too much movement (e.g. a video) to judge
             changed.paste(0, box)
         return changed.histogram()[255] > 60  # more than a blinking caret
 
+    @staticmethod
+    def still(a: Image.Image, b: Image.Image) -> bool:
+        """No more movement between two shots than a blinking caret."""
+        diff = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0)
+        return diff.histogram()[255] <= 60
+
     def thumbnail(self) -> Image.Image:
-        return _thumbnail_gray(self._capture_raw()[0])
+        with self.clean():
+            return _thumbnail_gray(self._capture_raw()[0])
 
     @staticmethod
     def changed(before: Image.Image, after: Image.Image) -> bool:
         """True if anything clearly visible differs between two thumbnails."""
         return _diff_ratio(before, after) > 0.0005
 
-    def wait_until_settled(self, *, min_s: float, max_s: float) -> None:
+    def wait_until_settled(
+        self, *, min_s: float, max_s: float, should_stop: Callable[[], bool] = lambda: False
+    ) -> None:
         """Block until the screen stops changing, so the next screenshot isn't a half-loaded page."""
         t0 = time.monotonic()
         time.sleep(min_s)
         prev = _thumbnail_gray(self._capture_raw()[0])
-        while time.monotonic() - t0 < max_s:
+        while time.monotonic() - t0 < max_s and not should_stop():
             time.sleep(0.15)
             cur = _thumbnail_gray(self._capture_raw()[0])
             if _diff_ratio(prev, cur) < 0.004:
@@ -263,6 +338,91 @@ class ScreenCapturer:
             private_app=frame.private_app,
         )
 
+    @staticmethod
+    def patch_changed(
+        frame: Frame,
+        sx: int,
+        sy: int,
+        current_img: Image.Image,
+        current_area: tuple[int, int, int, int],
+        *,
+        radius: int = 36,
+        threshold: float = 0.22,
+    ) -> bool:
+        """True when the local patch around screen point `(sx, sy)` changed visibly since `frame`.
+
+        Guards against stale clicks when a popup, toast, or layout shift appears right before a click.
+        """
+        if not frame.jpeg:
+            return False
+        try:
+            old_img = Image.open(io.BytesIO(frame.jpeg)).convert("L")
+        except Exception:
+            return False
+        fx, fy = frame.from_screen_coords(sx, sy)
+        ox1, oy1 = max(0, fx - radius), max(0, fy - radius)
+        ox2, oy2 = min(old_img.width, fx + radius), min(old_img.height, fy + radius)
+        if ox2 - ox1 < 8 or oy2 - oy1 < 8:
+            return False
+
+        cx, cy, cw, ch = current_area
+        if cw <= 0 or ch <= 0:
+            return False
+        sx1, sy1 = frame.to_screen_coords(ox1, oy1)
+        sx2, sy2 = frame.to_screen_coords(ox2, oy2)
+        rx = current_img.width / max(1, cw)
+        ry = current_img.height / max(1, ch)
+        nx1 = max(0, min(current_img.width - 1, round((sx1 - cx) * rx)))
+        ny1 = max(0, min(current_img.height - 1, round((sy1 - cy) * ry)))
+        nx2 = max(nx1 + 1, min(current_img.width, round((sx2 - cx) * rx)))
+        ny2 = max(ny1 + 1, min(current_img.height, round((sy2 - cy) * ry)))
+
+        old_patch = old_img.crop((ox1, oy1, ox2, oy2)).resize((48, 48), Image.Resampling.BILINEAR)
+        new_patch = current_img.crop((nx1, ny1, nx2, ny2)).convert("L").resize((48, 48), Image.Resampling.BILINEAR)
+        diff = ImageChops.difference(old_patch, new_patch)
+        raw = diff.tobytes()
+        if not raw:
+            return False
+        changed = sum(1 for b in raw if b > 24)
+        return (changed / len(raw)) > threshold
+
+    @staticmethod
+    def preview_crop(
+        frame: Frame,
+        x: int,
+        y: int,
+        w: int = 0,
+        h: int = 0,
+        *,
+        pad: int = 44,
+    ) -> bytes:
+        """Render a compact JPEG crop around a target point/box in `frame` coords for confirmation previews."""
+        if not frame.jpeg:
+            return b""
+        try:
+            img = Image.open(io.BytesIO(frame.jpeg)).convert("RGB")
+        except Exception:
+            return b""
+        if w > 0 and h > 0:
+            x1, y1 = max(0, x - pad), max(0, y - pad)
+            x2, y2 = min(img.width, x + w + pad), min(img.height, y + h + pad)
+            crop = img.crop((x1, y1, max(x1 + 1, x2), max(y1 + 1, y2)))
+            draw = ImageDraw.Draw(crop)
+            draw.rectangle([x - x1, y - y1, x - x1 + w, y - y1 + h], outline=(255, 114, 42), width=3)
+        else:
+            x1, y1 = max(0, x - pad * 2), max(0, y - pad)
+            x2, y2 = min(img.width, x + pad * 2), min(img.height, y + pad)
+            crop = img.crop((x1, y1, max(x1 + 1, x2), max(y1 + 1, y2)))
+            draw = ImageDraw.Draw(crop)
+            cx, cy = x - x1, y - y1
+            r = 12
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(255, 114, 42), width=3)
+            draw.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=(255, 114, 42))
+        if crop.width > 260:
+            ratio = 260 / crop.width
+            crop = crop.resize((260, max(1, round(crop.height * ratio))), Image.Resampling.LANCZOS)
+        return _encode_jpeg(crop, quality=82)
+
     def start_background(self, fps: float = 2.0) -> None:
         if self._bg_thread and self._bg_thread.is_alive():
             return
@@ -272,7 +432,15 @@ class ScreenCapturer:
         def _loop() -> None:
             while not self._stop_event.is_set():
                 try:
-                    self.capture(force=not bool(self._ring), min_diff=0.015)
+                    if not self.fake and detect_session_type() == "wayland":
+                        from .portal import shared_session
+
+                        # Never pop up an unsolicited Wayland Screen Sharing dialog from background polling;
+                        # wait until an explicit user task opens the portal session first.
+                        if not shared_session().is_connected():
+                            self._stop_event.wait(interval)
+                            continue
+                    self.capture(force=not bool(self._ring), min_diff=0.015, clean=False)
                 except Exception:
                     pass
                 self._stop_event.wait(interval)

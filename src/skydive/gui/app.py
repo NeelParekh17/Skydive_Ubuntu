@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import sys
 import threading
 import time
 
-from ..audio.handsfree import HandsFreeListener, VoiceRouter, is_local_stt
+from ..audio.handsfree import HandsFreeListener, StopSpotter, VoiceRouter, is_local_stt, is_stop, stop_word_stt
 from ..audio.recorder import MicRecorder
 from ..audio.stt import get_stt
 from ..audio.spoken import spoken_result
@@ -22,29 +23,17 @@ from ..config import Config
 from ..consent import format_disclosure, record_consent, unaccepted_services
 from ..safety.gate import Verdict
 from ..types import CompanionState, Message, Mode, OverlayShape
+from ..ubuntu.env import is_wayland, screen_locked, stop_shortcut
 from ..ubuntu.hotkeys import GlobalInputMonitor
 from .main_window import SkydiveMainWindow
 from .onboarding import OnboardingWizard
 from .overlay import AnswerCardWindow, CompanionOverlay, ConfirmationPillWindow
 from .popover import CommandPopover
 from .qt_compat import QtCore, QtWidgets, TrayTrigger, exec_app, exec_dialog
+from .replay import ReplayDialog
+from .sandbox import PracticeSandboxWindow
 from .settings import SettingsDialog
 from .theme import DARK_QSS, STATE_COLORS, make_app_icon
-
-
-def screen_locked() -> bool:
-    """True when the desktop session is locked."""
-    try:
-        sid = subprocess.run(
-            ["loginctl", "show-user", str(os.getuid()), "-p", "Display", "--value"],
-            capture_output=True, text=True, timeout=1,
-        ).stdout.strip()  # fmt: skip
-        out = subprocess.run(
-            ["loginctl", "show-session", sid, "-p", "LockedHint", "--value"], capture_output=True, text=True, timeout=1
-        ).stdout
-        return out.strip() == "yes"
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 def play_chime() -> None:
@@ -70,11 +59,13 @@ class _QtSignalBridge(QtCore.QObject):
     companion_move = QtCore.pyqtSignal(int, int, str)
     voice_level = QtCore.pyqtSignal(float)
     run_finished = QtCore.pyqtSignal(bool, str, str)
-    confirm_requested = QtCore.pyqtSignal(str, str, object)
+    confirm_requested = QtCore.pyqtSignal(str, str, object, object, bytes)
+    hide_overlay_req = QtCore.pyqtSignal(bool, object)
     transcript_ready = QtCore.pyqtSignal(str, float)
     system_notice = QtCore.pyqtSignal(str)
     ptt_pressed = QtCore.pyqtSignal()
     voice_heard = QtCore.pyqtSignal(str, float)
+    stop_heard = QtCore.pyqtSignal()
     voice_timeout = QtCore.pyqtSignal(str)
     ptt_released = QtCore.pyqtSignal()
 
@@ -88,6 +79,7 @@ class SkydiveDesktopApp:
         self.compact = compact
         self.qt_app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["skydive-ubuntu"])
         self.qt_app.setApplicationName("Skydive Ubuntu")
+        self.qt_app.setDesktopFileName("skydive-ubuntu")  # Wayland's name for our windows
         self.qt_app.setQuitOnLastWindowClosed(False)
         self.qt_app.setStyleSheet(DARK_QSS)
 
@@ -118,6 +110,7 @@ class SkydiveDesktopApp:
         self.mic = MicRecorder(on_level=lambda lvl: self.bridge.voice_level.emit(lvl))
         self._current_mode = Mode.parse(config.default_mode)
         self._running = False
+        self._chatting = False  # what runs is a chat answer, which cannot be steered
         self._quitting = False
         self.voice = VoiceRouter()
         self.listener: HandsFreeListener | None = None
@@ -128,10 +121,12 @@ class SkydiveDesktopApp:
         self._task_started = 0.0
         self._said = ""  # the model's own spoken line, said when the task ends
 
-        # Transparent Overlay, Answer Card, Confirmation Pill
+        # Transparent Overlay, Answer Card, Confirmation Pill, Sandbox
         self.overlay = CompanionOverlay()
         self.answer_card = AnswerCardWindow()
         self.confirm_pill = ConfirmationPillWindow()
+        self._sandbox: PracticeSandboxWindow | None = None
+        self.agent.capturer.hide_own_windows = self._hide_overlay_for_capture
 
         # Full ChatGPT/Gemini-style Main Window
         self.main_window = SkydiveMainWindow(
@@ -171,23 +166,27 @@ class SkydiveDesktopApp:
         self.bridge.voice_level.connect(self.overlay.set_voice_level)
         self.bridge.run_finished.connect(self._ui_run_finished)
         self.bridge.confirm_requested.connect(self._ui_confirm_request)
+        self.bridge.hide_overlay_req.connect(self._ui_hide_overlay)
         self.bridge.transcript_ready.connect(self._ui_transcript_ready)
         self.bridge.system_notice.connect(self.main_window.show_system_notice)
         self.bridge.ptt_pressed.connect(self._start_listening)
         self.bridge.voice_heard.connect(self._ui_voice_heard)
+        self.bridge.stop_heard.connect(self._voice_stop)
         self.bridge.voice_timeout.connect(self._ui_voice_timeout)
         self.bridge.ptt_released.connect(self._finish_listening)
 
         # Pre-warm local offline speech models in background so first voice turn & reply are snappy!
         from ..audio.stt import preload_stt
 
-        preload_stt(config.stt, config)
+        if not fake:
+            preload_stt(config.stt, config)
         if not fake and (config.speak_replies or config.hands_free):
             preload_tts(config)
 
         # GNOME System Tray (ubuntu-appindicators)
+        stop_hint = stop_shortcut()
         self.tray = QtWidgets.QSystemTrayIcon(make_app_icon(), self.qt_app)
-        self.tray.setToolTip("Skydive Ubuntu — Click to open, Hold Ctrl+Space to talk, Esc ×2 to stop")
+        self.tray.setToolTip(f"Skydive Ubuntu — Click to open, Hold {config.talk_shortcut} to talk, {stop_hint} to stop")
         self.tray.activated.connect(self._tray_activated)
         self._build_tray_menu()
         self.tray.show()
@@ -212,14 +211,21 @@ class SkydiveDesktopApp:
             self._apply_hands_free()
 
     def _build_tray_menu(self) -> None:
+        stop_hint = stop_shortcut()
         menu = QtWidgets.QMenu()
         act_main = menu.addAction("Open Skydive")
         act_main.triggered.connect(self.show_main_window)
         act_pop = menu.addAction("Compact Bar")
         act_pop.triggered.connect(self.show_compact_popover)
-        act_stop = menu.addAction("Stop (Esc ×2)")
+        act_stop = menu.addAction(f"Stop ({stop_hint})")
         act_stop.triggered.connect(self.emergency_stop)
         menu.addSeparator()
+        act_undo = menu.addAction("Undo Last Step")
+        act_undo.triggered.connect(self.undo_last_step)
+        act_replay = menu.addAction("Session Replay…")
+        act_replay.triggered.connect(self.open_replay)
+        act_sandbox = menu.addAction("Practice Sandbox…")
+        act_sandbox.triggered.connect(self.open_sandbox)
         act_clear = menu.addAction("Clear Overlay")
         act_clear.triggered.connect(self._clear_all_overlay)
         act_set = menu.addAction("Settings…")
@@ -228,6 +234,51 @@ class SkydiveDesktopApp:
         act_quit = menu.addAction("Quit")
         act_quit.triggered.connect(self.quit)
         self.tray.setContextMenu(menu)
+
+    def _hide_overlay_for_capture(self, hidden: bool) -> bool:
+        """True if something was on screen, which the desktop still needs a moment to remove."""
+        if self._quitting:
+            return False
+        if threading.current_thread() is threading.main_thread():
+            drawn = self.overlay.set_capture_hidden(hidden)
+            self.qt_app.processEvents()
+            return drawn
+        done = threading.Event()
+        drawn_out: list[bool] = []
+        self.bridge.hide_overlay_req.emit(hidden, (done, drawn_out))
+        if not hidden:
+            return False  # nobody waits for it to come back
+        done.wait(timeout=0.5)
+        return drawn_out != [False]
+
+    def _ui_hide_overlay(self, hidden: bool, reply: tuple[threading.Event, list[bool]]) -> None:
+        done, drawn_out = reply
+        try:
+            drawn_out.append(self.overlay.set_capture_hidden(hidden))
+            self.qt_app.processEvents()
+        finally:
+            done.set()
+
+    def open_replay(self) -> None:
+        parent = self.main_window if self.main_window.isVisible() else self.popover
+        dlg = ReplayDialog(parent=parent)
+        exec_dialog(dlg)
+
+    def open_sandbox(self) -> None:
+        if self._sandbox is None:
+            self._sandbox = PracticeSandboxWindow(on_emit_overlay=self._ui_overlay_shape)
+        self._sandbox.show()
+        self._sandbox.raise_()
+        self._sandbox.activateWindow()
+
+    def undo_last_step(self) -> None:
+        if self._running:
+            self.popover.add_log("Wait for the running task to stop before undoing.")
+            return
+        if not self.agent.can_undo:
+            self.main_window.show_system_notice("Nothing recent that can be undone safely.")
+            return
+        self.submit_task("undo last step", self._current_mode)
 
     def _tray_activated(self, reason) -> None:
         if reason == TrayTrigger:
@@ -251,15 +302,19 @@ class SkydiveDesktopApp:
 
     def _prewarm_provider(self) -> None:
         """Let providers with a slow cold start (agy CLI) get ready before the first request."""
-        prewarm = getattr(self.agent.provider, "prewarm", None)
-        if prewarm is not None and not self.fake:
-            asyncio.run_coroutine_threadsafe(prewarm(), self._loop)
+        if self.fake:
+            return
+        for prov in (self.agent.provider, self.agent.grounder):
+            prewarm = getattr(prov, "prewarm", None)
+            if prewarm is not None:
+                asyncio.run_coroutine_threadsafe(prewarm(), self._loop)
 
     def _reconfigure_agent(self) -> None:
-        old = self.agent.provider
+        old_provs = (self.agent.provider, self.agent.grounder)
         self.agent.reconfigure(self.config)
-        if (close := getattr(old, "close", None)) is not None:
-            self._loop.call_soon_threadsafe(close)
+        for old in old_provs:
+            if (close := getattr(old, "close", None)) is not None:
+                self._loop.call_soon_threadsafe(close)
         self._prewarm_provider()
 
     def _clear_all_overlay(self) -> None:
@@ -273,8 +328,12 @@ class SkydiveDesktopApp:
     def _task_begins(self) -> None:
         self.speaker.stop()
         self._running = True
+        self.agent.killswitch.reset()  # here and not when the task really starts, so that a stop in between counts
         self._task_started = time.monotonic()
         self._said = ""
+        # The last answer would cover part of the screen that this task is about
+        self._card_closing = self.answer_card.isVisible()
+        self.answer_card.hide()
 
     def _speak_result(self, ok: bool, summary: str, answer_text: str) -> None:
         spoken, self._spoken_task = self._spoken_task, False
@@ -317,11 +376,15 @@ class SkydiveDesktopApp:
             self.agent.killswitch.trigger(f"Paused — {reason}")
 
     def emergency_stop(self) -> None:
+        self._next_voice_task = ""
         self.speaker.stop()
         self.agent.killswitch.trigger("Stopped by user")
+        self.confirm_pill.answer(False)
         self.monitor.watch_takeover = False
         self.popover.set_running(False)
         self.main_window.set_running(False)
+        if not self._running:
+            self._ui_state(CompanionState.IDLE, "Ready")
 
     def _ensure_consent(self) -> bool:
         pending = unaccepted_services(self.config)
@@ -339,16 +402,17 @@ class SkydiveDesktopApp:
             return True
         return False
 
-    def submit_chat(self, text: str, history: list[ChatMessage], attach_screen: bool) -> None:
-        """ChatGPT / Gemini-style streaming chat with optional live desktop screenshot."""
+    def submit_chat(self, text: str, history: list[ChatMessage], attach_screen: bool) -> bool:
+        """ChatGPT / Gemini-style streaming chat with optional live desktop screenshot. False if it did not start."""
         if self._running:
-            return
+            return False
         if not self.fake and not self._ensure_consent():
             self.main_window.on_finished(False, "Cancelled: privacy disclosure not accepted.", "")
-            return
+            return False
         self._task_begins()
-        self.main_window.set_running(True)
-        self.popover.set_running(True)
+        self._chatting = True
+        self.main_window.set_running(True, can_steer=False)
+        self.popover.set_running(True, can_steer=False)
 
         msg_history = [Message(m.role, m.content) for m in history if m.role in ("user", "assistant")]
 
@@ -358,19 +422,35 @@ class SkydiveDesktopApp:
                 on_token=lambda ch: self.bridge.token_received.emit(ch),
                 on_log=lambda m: self.bridge.log_added.emit(m),
             )
-            res = await self.agent.chat(text, history=msg_history, attach_screen=attach_screen, callbacks=cb)
+            if self._card_closing:
+                await asyncio.sleep(0.3)  # GNOME fades windows out
+            res = await self.agent.chat(text, history=msg_history, attach_screen=attach_screen, callbacks=cb, keep_stop=True)
             self.bridge.run_finished.emit(res.ok, res.summary, res.answer_text)
 
         asyncio.run_coroutine_threadsafe(_run_chat(), self._loop)
+        return True
 
-    def submit_task(self, text: str, mode: Mode) -> None:
-        """Computer-use agent execution (Guide / Dry-Run / Background / Drive)."""
+    def submit_task(self, text: str, mode: Mode) -> bool:
+        """Computer-use agent execution (Guide / Dry-Run / Background / Drive).
+
+        Submitting text while a task is already running steers it mid-flight. Returns False when the text
+        could not be used now, so that the window it was typed in can keep it.
+        """
+        if is_stop(text):
+            self.emergency_stop()
+            return True
         if self._running:
-            return
+            if self._chatting or self.agent.killswitch.stopped:
+                self.popover.add_log("Still finishing the last request; send this again in a moment.")
+                return False
+            self.agent.steer(text)
+            self.popover.add_log(f"Steer: {text}")
+            self._ui_state(CompanionState.WORKING, f"Steering: {text[:36]}")
+            return True
         if not self.fake and not self._ensure_consent():
             self.popover.add_log("Cancelled: privacy disclosure not accepted.")
             self.main_window.on_finished(False, "Cancelled: privacy disclosure not accepted.", "")
-            return
+            return False
         self._task_begins()
         self._current_mode = mode
         self.popover.set_running(True)
@@ -388,7 +468,9 @@ class SkydiveDesktopApp:
 
                 # Clicking Allow must not count as the user taking over
                 self.monitor.watch_takeover = False
-                self.bridge.confirm_requested.emit(cmd.describe(), verdict.reason, _resolve)
+                self.bridge.confirm_requested.emit(
+                    cmd.describe(), verdict.reason, _resolve, verdict.anchor, verdict.preview
+                )
                 try:
                     return await fut
                 finally:
@@ -403,10 +485,13 @@ class SkydiveDesktopApp:
                 on_log=lambda m: self.bridge.log_added.emit(m),
                 on_confirm=_confirm,
             )
-            res = await self.agent.run(text, mode=mode, callbacks=cb)
+            if self._card_closing:
+                await asyncio.sleep(0.3)  # GNOME fades windows out
+            res = await self.agent.run(text, mode=mode, callbacks=cb, keep_stop=True)
             self.bridge.run_finished.emit(res.ok, res.summary, res.answer_text)
 
         asyncio.run_coroutine_threadsafe(_run(), self._loop)
+        return True
 
     # ---- Hands-free voice ----
     def _apply_hands_free(self) -> None:
@@ -427,21 +512,47 @@ class SkydiveDesktopApp:
 
     def _start_listener(self) -> None:
         stt = get_stt(self.config.stt, self.config)
+        barge_in = bool(self.config.barge_in)
+
+        def muted() -> bool:
+            """Not listening to itself: only echo cancellation makes it safe to listen while Skydive speaks."""
+            return self.mic.is_recording or (self.speaker.speaking and not (barge_in and self.speaker.echo_cancelled))
+
+        def transcribe(pcm: bytes, rate: int) -> str:
+            return asyncio.run(asyncio.wait_for(stt.transcribe(pcm, rate), timeout=30.0))
+
         self.listener = HandsFreeListener(
-            transcribe=lambda pcm, rate: asyncio.run(asyncio.wait_for(stt.transcribe(pcm, rate), timeout=30.0)),
+            transcribe=transcribe,
             on_text=self.bridge.voice_heard.emit,
             on_tick=self._voice_tick,
             on_error=self.bridge.system_notice.emit,
-            is_muted=lambda: self.speaker.speaking or self.mic.is_recording,
+            is_muted=muted,
             quick_replies=lambda: (self._running or self.confirm_pill.waiting) and not self.voice.armed,
             on_level=lambda lvl: self.voice.listening and self.bridge.voice_level.emit(lvl),
+            on_speech_start=(self.speaker.stop if barge_in else None),
+            echo_cancel=True,
+            use_cancelled=barge_in,
         )
         self.listener.start()
+        self.spotter = StopSpotter(
+            transcribe=transcribe if self.config.stt.startswith("fake") else stop_word_stt(transcribe),
+            on_stop=self.bridge.stop_heard.emit,
+            busy=lambda: self._running and not self.mic.is_recording,
+            speaking=lambda: self.speaker.text if self.speaker.speaking else "",
+        )
+        self.spotter.start()
+        self.speaker.sink = self.listener.echo_cancel_sink
+        if barge_in and not self.speaker.sink:
+            self.main_window.show_system_notice(
+                "Interrupting Skydive by voice is off: the sound server has no echo cancellation."
+            )
 
     def _stop_listener(self) -> None:
         self._one_shot = False
         self.voice.disarm()
         if self.listener is not None:
+            self.speaker.sink = ""
+            self.spotter.stop()
             self.listener.stop()
             self.listener = None
 
@@ -495,23 +606,32 @@ class SkydiveDesktopApp:
         elif action in {"yes", "no"}:
             self.confirm_pill.answer(action == "yes")
         elif action == "stop":
-            self._next_voice_task = ""
-            self.confirm_pill.answer(False)
-            self.speaker.stop()
-            spoken_task = self._voice_task
-            if self._running:
-                self.emergency_stop()
-                self._voice_task = spoken_task  # "stop" ends the task, not the conversation
-            self._ui_voice_timeout("")
+            self._voice_stop()
         elif action == "ask":
             self._show_armed(f"“{said[:40]}”: yes or no?")
             self.speaker.speak("Yes or no?", force=True)
         elif action == "armed":
             self._show_armed(f"{said[-30:]} …" if said else "Listening…")
             play_chime()
+        elif action == "steer" and (self._chatting or self.agent.killswitch.stopped):
+            self._ui_voice_timeout("")
+            self._voice_command(said, stt_ms)  # starts as soon as the current answer is finished
+        elif action == "steer":
+            self._ui_voice_timeout("")
+            self.popover.add_log(f"Voice steer ({stt_ms:.0f} ms): “{said}”")
+            self.agent.steer(said)
+            self._ui_state(CompanionState.WORKING, f"Steering: {said[:36]}")
         else:
             self._ui_voice_timeout("")
             self._voice_command(said, stt_ms)
+
+    def _voice_stop(self) -> None:
+        """Said "stop": silence at once, and the running task ends."""
+        spoken_task = self._voice_task
+        self.voice.disarm()
+        self.emergency_stop()
+        self._voice_task = spoken_task and self._running  # "stop" ends the task, not the conversation
+        self._ui_voice_timeout("")
 
     def _voice_command(self, text: str, stt_ms: float) -> None:
         self.popover.add_log(f"Voice ({stt_ms:.0f} ms): “{text}”")
@@ -604,6 +724,9 @@ class SkydiveDesktopApp:
         asyncio.run_coroutine_threadsafe(_transcribe(), self._loop)
 
     def _ui_transcript_ready(self, text: str, stt_ms: float) -> None:
+        if is_stop(text):
+            self._voice_stop()
+            return
         self._ui_state(CompanionState.WORKING, f'Heard ({stt_ms:.0f} ms): "{text[:45]}"')
         if self.main_window.isVisible():
             self.main_window.submit_user_message(text)
@@ -629,13 +752,20 @@ class SkydiveDesktopApp:
         else:
             self.overlay.add_shape(shape)
 
-    def _ui_confirm_request(self, cmd_desc: str, reason: str, resolve_cb) -> None:
-        self.confirm_pill.ask(cmd_desc, reason, resolve_cb, timeout_s=60)
+    def _ui_confirm_request(
+        self,
+        cmd_desc: str,
+        reason: str,
+        resolve_cb,
+        anchor=None,
+        preview: bytes = b"",
+    ) -> None:
+        self.confirm_pill.ask(cmd_desc, reason, resolve_cb, timeout_s=60, anchor=anchor, preview=preview)
         if self.listener is not None and self.config.hands_free:
             self.speaker.speak(f"{reason[:280]} Yes or no?", force=True)
 
     def _ui_run_finished(self, ok: bool, summary: str, answer_text: str) -> None:
-        self._running = False
+        self._running = self._chatting = False
         self.monitor.watch_takeover = False
         self.popover.set_running(False)
         self.popover.add_log(("✓ " if ok else "✕ ") + summary)
@@ -676,7 +806,8 @@ class SkydiveDesktopApp:
             self.monitor.set_talk_shortcut(self.config.talk_shortcut)
             self.popover.refresh_config(self.config)
             self.main_window.sync_config()
-            preload_stt(self.config.stt, self.config)
+            if not self.fake:
+                preload_stt(self.config.stt, self.config)
             if not self.fake and (self.config.speak_replies or self.config.hands_free):
                 preload_tts(self.config)
             self._apply_hands_free()
@@ -690,7 +821,12 @@ class SkydiveDesktopApp:
             self.config.provider = old
 
         parent = self.main_window if self.main_window.isVisible() else self.popover
-        wiz = OnboardingWizard(self.config, on_try_demo=_run_demo, parent=parent)
+        wiz = OnboardingWizard(
+            self.config,
+            on_try_demo=_run_demo,
+            on_open_sandbox=self.open_sandbox,
+            parent=parent,
+        )
         if exec_dialog(wiz):
             self._reconfigure_agent()
             self.popover.refresh_config(self.config)
@@ -716,6 +852,8 @@ class SkydiveDesktopApp:
         self.overlay.close()
         self.answer_card.close()
         self.confirm_pill.close()
+        if self._sandbox is not None:
+            self._sandbox.close()
         self.popover.close()
         self.main_window.close()
         self.tray.hide()
@@ -726,6 +864,35 @@ class SkydiveDesktopApp:
         self.qt_app.quit()
 
 
+def _xwayland_reachable() -> bool:
+    disp = os.environ.get("DISPLAY", "")
+    if not disp or not disp.startswith(":"):
+        return False
+    num = disp[1:].split(".", 1)[0]
+    if not num.isdigit():
+        return False
+    sock_path = f"/tmp/.X11-unix/X{num}"
+    if not os.path.exists(sock_path):
+        return False
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", "from Xlib import display; display.Display().close()"],
+            capture_output=True,
+            timeout=1.5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def choose_qt_platform() -> None:
+    # On GNOME Wayland, XWayland (`xcb`) lets frameless confirmation pills place themselves
+    # at exact target coordinates; fall back cleanly to native `wayland` when XWayland isn't up.
+    if is_wayland() and not os.environ.get("QT_QPA_PLATFORM"):
+        os.environ["QT_QPA_PLATFORM"] = "xcb" if _xwayland_reachable() else "wayland"
+
+
 def launch_gui(config: Config | None = None, *, fake: bool = False, compact: bool = False) -> int:
+    choose_qt_platform()
     app = SkydiveDesktopApp(config or Config.load(), fake=fake, compact=compact)
     return app.run()

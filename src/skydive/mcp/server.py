@@ -7,18 +7,65 @@ risk decision checks, mode switching, and emergency stop.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shutil
+import sys
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent
 
 from ..brain.loop import BrainAgent
+from ..commands import quote
 from ..config import Config
-from ..types import Mode
+from ..overlay_client import OverlayClient
+from ..types import ElementTable, Mode, OverlayShape
 from ..ubuntu.apps import active_app_name, list_running_windows
 from ..ubuntu.env import ensure_ubuntu_session_env
+
+
+def _shape_to_command(shape: dict[str, Any]) -> str | None:
+    kind = str(shape.get("kind") or "").strip().lower()
+    label = str(shape.get("label") or "")
+    lbl = f" {quote(label)}" if label else ""
+    if kind == "clear":
+        return "clear"
+    if kind in ("box", "highlight"):
+        return f"{kind} {int(shape['x'])} {int(shape['y'])} {int(shape['w'])} {int(shape['h'])}{lbl}"
+    if kind == "circle":
+        return f"circle {int(shape['x'])} {int(shape['y'])} {int(shape.get('r', shape.get('radius', 24)))}{lbl}"
+    if kind == "arrow":
+        return f"arrow {int(shape['x1'])} {int(shape['y1'])} {int(shape['x2'])} {int(shape['y2'])}{lbl}"
+    if kind == "step":
+        return f"step {int(shape.get('k', shape.get('step_num', 1)))} {int(shape['x'])} {int(shape['y'])}{lbl}"
+    if kind == "point":
+        return f"point {int(shape['x'])} {int(shape['y'])}{lbl}"
+    if kind == "label":
+        text = str(shape.get("text") or label or "")
+        return f"label {int(shape['x'])} {int(shape['y'])} {quote(text)}" if text else None
+    return None
+
+
+def format_mcp_config(binary_path: str | None = None) -> str:
+    """Return ready-to-paste MCP configs for Claude Code, Cursor, and Codex CLI."""
+    cmd = binary_path or shutil.which("skydive") or str(Path(sys.executable).parent / "skydive")
+    mcp_json = json.dumps(
+        {"mcpServers": {"skydive": {"command": cmd, "args": ["mcp"]}}},
+        indent=2,
+    )
+    return (
+        "# Claude Code (one command):\n"
+        f"claude mcp add -s user skydive -- {cmd} mcp\n\n"
+        "# Cursor (.cursor/mcp.json) / Claude Desktop / generic MCP JSON:\n"
+        f"{mcp_json}\n\n"
+        "# Codex CLI (~/.codex/config.toml):\n"
+        "[mcp_servers.skydive]\n"
+        f'command = "{cmd}"\n'
+        'args = ["mcp"]\n'
+    )
 
 
 def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> FastMCP:
@@ -28,6 +75,15 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
     cfg = replace(config or Config.load(), confirmations=True)
     agent = BrainAgent(cfg, fake=fake)
     current_mode = Mode.DRY_RUN
+    overlay: OverlayClient | None = None
+    if not fake:
+        overlay = OverlayClient()
+        agent.executor.on_overlay = overlay
+        agent.capturer.hide_own_windows = overlay.hide
+    seen: ElementTable | None = None  # what the caller last looked at: its `#N` must keep their meaning
+
+    def table_for(lines: list[str]) -> ElementTable | None:
+        return seen if any("#" in line for line in lines) else None
 
     mcp = FastMCP(
         "skydive-ubuntu",
@@ -47,6 +103,7 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
         Set `include_screenshot=True` (default) to receive the live JPEG image directly for multimodal vision.
         Optionally set `private_app` (e.g. "Firefox") to restrict capture and AT-SPI2 to that single app.
         """
+        nonlocal seen
         if private_app.strip():
             agent.capturer.set_private_app(private_app.strip())
         elif not cfg.private_mode:
@@ -54,7 +111,8 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
 
         frame = agent.capturer.capture(force=True)
         assert frame is not None
-        els = agent.atspi.snapshot(app_name=private_app.strip() or (cfg.private_app if cfg.private_mode else ""))
+        els, withheld = await agent.read_window(app=private_app.strip() or (cfg.private_app if cfg.private_mode else ""))
+        seen = els
         app = els.app_name or ("" if fake else active_app_name())
         payload: dict[str, Any] = {
             "mode": current_mode.value,
@@ -75,6 +133,8 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
                 "AT-SPI2 element commands: press #N, type #N \"text\", focus #N, open \"AppName\"."
             ),
         }
+        if withheld:
+            payload["elements_withheld"] = withheld
         result: list[Any] = [TextContent(type="text", text=json.dumps(payload, indent=2))]
         if include_screenshot and frame.jpeg:
             result.append(ImageContent(type="image", data=frame.b64(), mimeType=frame.mime))
@@ -118,8 +178,14 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
         )
 
     @mcp.tool()
-    async def skydive_act(commands: list[str], mode: str | None = None) -> str:
+    async def skydive_act(
+        commands: list[str],
+        mode: str | None = None,
+        screenshot_after: bool = False,
+    ) -> Any:
         """Execute explicit Skydive command lines validated through SafetyGate.
+
+        Pass `screenshot_after=True` to receive a fresh post-action JPEG screenshot in the same round-trip.
 
         Examples:
           ['open "Firefox"']
@@ -128,9 +194,94 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
           ['scroll 640 360 0 360']
         """
         m = Mode.parse(mode) if mode else current_mode
-        res = await agent.execute_lines(commands, mode=m)
+        res = await agent.execute_lines(commands, mode=m, elements=table_for(commands))
+        payload = {"ok": res.ok, "mode": m.value, "summary": res.summary, "steps": res.steps_executed}
+        if not screenshot_after:
+            return json.dumps(payload, indent=2)
+        frame = agent.capturer.capture(force=True)
+        out: list[Any] = [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        if frame is not None and frame.jpeg:
+            out.append(ImageContent(type="image", data=frame.b64(), mimeType=frame.mime))
+        return out
+
+    @mcp.tool()
+    async def skydive_run_batch(
+        steps: list[dict[str, Any]],
+        mode: str | None = None,
+        stop_on_error: bool = True,
+        screenshot_after: bool = False,
+    ) -> Any:
+        """Run 1 to 100 ordered desktop steps (`{"command": "..."}` or `{"sleep_ms": 250}`) in one round-trip.
+
+        Every command still passes through SafetyGate. Set `screenshot_after=True` to return a fresh frame.
+        """
+        if not steps or len(steps) > 100:
+            return json.dumps({"ok": False, "error": "steps must contain 1 to 100 items"}, indent=2)
+        m = Mode.parse(mode) if mode else current_mode
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        agent.killswitch.reset()  # once: a stop between two steps must end the whole batch
+        for idx, item in enumerate(steps):
+            if agent.killswitch.stopped:
+                break
+            if not isinstance(item, dict):
+                all_ok = False
+                results.append({"index": idx, "ok": False, "error": "step must be an object"})
+                if stop_on_error:
+                    break
+                continue
+            if "sleep_ms" in item:
+                ms = max(0, min(10000, int(item["sleep_ms"])))
+                await asyncio.sleep(ms / 1000.0)
+                results.append({"index": idx, "ok": True, "summary": f"slept {ms}ms"})
+                continue
+            cmd_line = str(item.get("command") or "").strip()
+            if not cmd_line:
+                all_ok = False
+                results.append({"index": idx, "ok": False, "error": "missing command or sleep_ms"})
+                if stop_on_error:
+                    break
+                continue
+            res = await agent.execute_lines([cmd_line], mode=m, elements=table_for([cmd_line]), keep_stop=True)
+            results.append({"index": idx, "ok": res.ok, "summary": res.summary})
+            if not res.ok:
+                all_ok = False
+                if stop_on_error or agent.killswitch.stopped:
+                    break
+        payload = {"ok": all_ok and not agent.killswitch.stopped, "mode": m.value, "results": results}
+        if not screenshot_after:
+            return json.dumps(payload, indent=2)
+        frame = agent.capturer.capture(force=True)
+        out: list[Any] = [TextContent(type="text", text=json.dumps(payload, indent=2))]
+        if frame is not None and frame.jpeg:
+            out.append(ImageContent(type="image", data=frame.b64(), mimeType=frame.mime))
+        return out
+
+    @mcp.tool()
+    async def skydive_annotate(shapes: list[dict[str, Any]]) -> str:
+        """Draw temporary click-through highlights on screen (`box`, `highlight`, `circle`, `arrow`, `step`, `point`, `label`, `clear`).
+
+        Pass an empty list `[]` or `[{"kind": "clear"}]` to clear the overlay. Always read-only (never clicks).
+        """
+        if not shapes:
+            agent.executor._emit_overlay(OverlayShape(kind="clear"))
+            return json.dumps({"ok": True, "drawn": 0, "cleared": True}, indent=2)
+        lines: list[str] = []
+        for s in shapes[:40]:
+            if isinstance(s, dict):
+                try:
+                    line = _shape_to_command(s)
+                except (KeyError, TypeError, ValueError):
+                    line = None
+                if line:
+                    lines.append(line)
+        if not lines:
+            return json.dumps({"ok": False, "error": "no valid annotation shapes supplied"}, indent=2)
+        res = await agent.execute_lines(lines, mode=Mode.GUIDE)
+        if overlay is not None and overlay.problem:
+            return json.dumps({"ok": False, "error": overlay.problem}, indent=2)
         return json.dumps(
-            {"ok": res.ok, "mode": m.value, "summary": res.summary, "steps": res.steps_executed},
+            {"ok": res.ok, "drawn": len(lines), "steps": res.steps_executed},
             indent=2,
         )
 

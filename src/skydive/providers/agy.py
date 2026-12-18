@@ -57,9 +57,12 @@ def _resolve_agy_model(spec_model: str) -> tuple[str, str]:
 
 def _build_prompt(messages: list[Message], image_paths: list[Path]) -> str:
     parts: list[str] = [
-        "IMPORTANT EXECUTION CONSTRAINT: You are acting purely as a read-only vision/text responder "
-        "for Skydive Ubuntu. Do NOT run any shell commands, do NOT write/edit/delete any files, and "
-        "do NOT call any tools EXCEPT `view_file` if screenshot image file path(s) are provided below."
+        "IMPORTANT EXECUTION CONSTRAINT: You are acting as the vision/planning model inside Skydive Ubuntu. "
+        "Do NOT invoke any shell, file-edit, or external tools directly (EXCEPT `view_file` if screenshot "
+        "image file path(s) are listed below). Reply ONLY with plain text following the [SYSTEM] instructions "
+        'below — outputting Skydive DSL command lines (such as `run "..."`, `click ...`, `type ...`, '
+        '`press ...`, `done "..."`) as plain text IS allowed and expected, because Skydive\'s host runtime '
+        "and SafetyGate validate and execute them safely."
     ]
     if image_paths:
         paths_str = "\n".join(f"- {p}" for p in image_paths)

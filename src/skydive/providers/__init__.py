@@ -5,12 +5,14 @@ from __future__ import annotations
 import httpx
 
 from ..config import Config, ConfigError, split_spec
-from . import agy, anthropic, fake, gemini, openai, openai_compat
+from . import agy, anthropic, codex, fake, gemini, openai, openai_compat
 from .base import Provider, ProviderError, StreamTiming
 
 VENDORS: dict[str, str] = {
     "agy": "agy",
     "antigravity": "agy",
+    "chatgpt": "codex",
+    "codex": "codex",
     "openai": "openai",
     "anthropic": "anthropic",
     "claude": "anthropic",
@@ -34,11 +36,13 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
     if kind is None:
         known = ", ".join(sorted(VENDORS))
         raise ConfigError(f"Unknown provider vendor {vendor!r}. Supported: {known}")
-    if not model and vendor not in ("fake", "agy", "antigravity"):
+    if not model and vendor not in ("fake", "agy", "antigravity", "chatgpt", "codex"):
         raise ConfigError(f"Provider spec {spec!r} needs a model name, e.g. {vendor}:<model>")
 
     if kind == "agy":
         return agy.create(model, cfg)
+    if kind == "codex":
+        return codex.create(model, cfg)
     if kind == "openai":
         return openai.create(model, cfg)
     if kind == "anthropic":

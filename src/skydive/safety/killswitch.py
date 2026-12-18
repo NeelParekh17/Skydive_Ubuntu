@@ -32,16 +32,15 @@ class KillSwitch:
 
     def trigger(self, reason: str = "Stopped by user") -> None:
         with self._lock:
-            already = self._stopped
             self._stopped = True
             self._reason = reason
             cbs = list(self._callbacks)
-        if not already:
-            for cb in cbs:
-                try:
-                    cb(reason)
-                except Exception:
-                    pass
+        # Also when already stopped: the task may be over, but Skydive still be talking
+        for cb in cbs:
+            try:
+                cb(reason)
+            except Exception:
+                pass
 
     def pause(self, reason: str = "Paused — user took control") -> None:
         with self._lock:

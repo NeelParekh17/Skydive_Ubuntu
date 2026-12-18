@@ -12,8 +12,9 @@ import re
 import time
 
 from ..secrets import redact
-from . import apps
+from . import apps, shell_ext
 from .apps import ALIASES, RunningWindow
+from .env import is_wayland
 from .shell import is_terminal
 
 MAX_TITLE = 90
@@ -153,6 +154,10 @@ def find_one(query: str) -> RunningWindow | str:
 
 def _ask_to_close(xid: int) -> None:
     """What clicking the X button does; the app may still ask to save. Needs no focus."""
+    if is_wayland():
+        if not shell_ext.close(xid):
+            raise RuntimeError("the window is gone")
+        return
     from Xlib import X, display as xdisplay
     from Xlib.protocol import event
 
@@ -180,7 +185,7 @@ def close_window(win: RunningWindow, *, timeout_s: float = 3.0) -> tuple[bool, s
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         wins = apps.list_running_windows()
-        if wins and all(w.xid != win.xid for w in wins):
+        if (wins or is_wayland()) and all(w.xid != win.xid for w in wins):
             return True, f"closed {label}"
         time.sleep(0.1)
     apps.focus_window_x11(win.xid)

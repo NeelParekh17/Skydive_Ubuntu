@@ -1,0 +1,17 @@
+{
+  "name": "skydive-ubuntu",
+  "version": "0.1.0",
+  "description": "Ubuntu Linux desktop vision, AT-SPI2/Wayland computer-use, and click-through overlay annotations via Skydive Ubuntu MCP.",
+  "author": {
+    "name": "Skydive Ubuntu Contributors"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/NeelParekh17/Skydive_Ubuntu",
+  "keywords": ["ubuntu", "linux", "computer-use", "desktop", "at-spi", "wayland", "mcp"],
+  "mcpServers": {
+    "skydive": {
+      "command": "skydive",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +74,12 @@ MODEL_PRESETS: list[dict[str, str]] = [
         "vendor": "agy",
         "label": "Antigravity CLI — Gemini 4 Neon",
         "note": "Flagship Gemini 4 reasoning via your signed-in `agy` CLI",
+    },
+    {
+        "spec": "chatgpt:default",
+        "vendor": "chatgpt",
+        "label": "ChatGPT plan — Codex CLI",
+        "note": "Uses your signed-in `codex` CLI (no API key needed)",
     },
     {
         "spec": "openrouter:google/gemini-3.5-flash-lite",
@@ -153,6 +159,7 @@ def is_local_vendor(vendor: str) -> bool:
     return vendor.lower() in KEYLESS_VENDORS
 
 
+_TABLES = ("base_urls", "key_envs")
 
 
 @dataclass
@@ -164,12 +171,12 @@ class Config:
     stt: str = "local:base"
     stt_language: str = ""
     speak_replies: bool = False
-    tts_backend: str = "kokoro"  # kokoro (on the GPU) | local (spd-say / espeak-ng) | off
+    tts_backend: str = "kokoro"  # kokoro | local (spd-say / espeak-ng) | off
     tts_voice: str = "af_heart"  # Kokoro voice or blend, e.g. "af_heart" or "af_heart:0.75+hf_alpha:0.25"
     tts_speed: float = 1.0
     default_mode: str = "background"
     allow_drive_mode: bool = False
-    confirmations: bool = False  # True = ask before risky actions; MCP and websocket clients are always checked
+    confirmations: bool = True  # ask before sending, deleting, paying, closing, ...; MCP and websocket clients are always checked
     max_width: int = 1280
     jpeg_quality: int = 75
     max_turns: int = 40
@@ -182,6 +189,12 @@ class Config:
     tree_first: bool = True  # Use fast agent-desktop accessibility tree (no screenshot) when available
     private_mode: bool = False
     private_app: str = ""
+    privacy_shield: bool = True  # hide password managers and password prompts from screenshots
+    shield_apps: str = ""  # more apps or window titles to hide, separated by commas
+    barge_in: bool = False  # keep listening while Skydive talks (removes its own voice with echo cancellation)
+    browser_bridge: bool = False  # read pages in the browser started by `skydive browser` (see ubuntu/cdp.py)
+    grounder: str = ""  # optional vendor:model that double-checks where a named button is
+    record_frames: bool = False  # keep the screenshots of each task on this computer for `skydive replay`
     app_notes_enabled: bool = True
     brain_host: str = "127.0.0.1"
     brain_port: int = 8765
@@ -215,6 +228,16 @@ class Config:
                     "sends": "screen frames, your request, and visible app accessibility text",
                 }
             )
+        elif p_vendor in ("chatgpt", "codex"):
+            services.append(
+                {
+                    "role": "Planner",
+                    "vendor": "openai-codex",
+                    "model": p_model or "default",
+                    "url": "local `codex` CLI -> OpenAI",
+                    "sends": "screen frames, your request, and visible app accessibility text",
+                }
+            )
         elif not is_local_vendor(p_vendor):
             services.append(
                 {
@@ -225,6 +248,38 @@ class Config:
                     "sends": "screen frames, your request, and visible app accessibility text",
                 }
             )
+        if self.grounder:
+            g_vendor, g_model = split_spec(self.grounder)
+            if g_vendor in ("agy", "antigravity"):
+                services.append(
+                    {
+                        "role": "Button finder",
+                        "vendor": "google-antigravity",
+                        "model": g_model or "default",
+                        "url": "local `agy` CLI -> Google Antigravity",
+                        "sends": "screen frames and the names of buttons to click",
+                    }
+                )
+            elif g_vendor in ("chatgpt", "codex"):
+                services.append(
+                    {
+                        "role": "Button finder",
+                        "vendor": "openai-codex",
+                        "model": g_model or "default",
+                        "url": "local `codex` CLI -> OpenAI",
+                        "sends": "screen frames and the names of buttons to click",
+                    }
+                )
+            elif not is_local_vendor(g_vendor):
+                services.append(
+                    {
+                        "role": "Button finder",
+                        "vendor": g_vendor,
+                        "model": g_model,
+                        "url": self.base_url(g_vendor),
+                        "sends": "screen frames and the names of buttons to click",
+                    }
+                )
         d_vendor, d_rest = split_spec(self.decider)
         if d_vendor == "structured" and d_rest:
             d_vendor, d_rest = split_spec(d_rest)
@@ -245,39 +300,13 @@ class Config:
             escaped = s.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{escaped}"'
 
-        def b(v: bool) -> str:
-            return "true" if v else "false"
+        def show(v: Any) -> str:
+            if isinstance(v, bool):
+                return "true" if v else "false"
+            return q(v) if isinstance(v, str) else str(round(v, 2) if isinstance(v, float) else v)
 
-        lines = [
-            "# Skydive Ubuntu configuration (~/.config/skydive/config.toml)",
-            f"provider = {q(self.provider)}",
-            f"decider = {q(self.decider)}",
-            f"stt = {q(self.stt)}",
-            f"stt_language = {q(self.stt_language)}",
-            f"speak_replies = {b(self.speak_replies)}",
-            f"tts_backend = {q(self.tts_backend)}",
-            f"tts_voice = {q(self.tts_voice)}",
-            f"tts_speed = {float(self.tts_speed):.2f}",
-            f"default_mode = {q(self.default_mode)}",
-            f"allow_drive_mode = {b(self.allow_drive_mode)}",
-            f"confirmations = {b(self.confirmations)}",
-            f"max_width = {int(self.max_width)}",
-            f"jpeg_quality = {int(self.jpeg_quality)}",
-            f"max_turns = {int(self.max_turns)}",
-            f"max_seconds = {float(self.max_seconds)}",
-            f"max_tokens = {int(self.max_tokens)}",
-            f"coordinate_space = {q(self.coordinate_space)}",
-            f"talk_shortcut = {q(self.talk_shortcut)}",
-            f"hands_free = {b(self.hands_free)}",
-            f"follow_up_seconds = {int(self.follow_up_seconds)}",
-            f"tree_first = {b(self.tree_first)}",
-            f"private_mode = {b(self.private_mode)}",
-            f"private_app = {q(self.private_app)}",
-            f"app_notes_enabled = {b(self.app_notes_enabled)}",
-            f"brain_host = {q(self.brain_host)}",
-            f"brain_port = {int(self.brain_port)}",
-            f"onboarding_complete = {b(self.onboarding_complete)}",
-        ]
+        lines = ["# Skydive Ubuntu configuration (~/.config/skydive/config.toml)"]
+        lines += [f"{f.name} = {show(getattr(self, f.name))}" for f in fields(self) if f.name not in _TABLES]
         if self.base_urls:
             lines.append("\n[base_urls]")
             for k, v in sorted(self.base_urls.items()):
@@ -305,38 +334,9 @@ class Config:
             except Exception:
                 data = {}
         cfg = cls()
-        simple_fields = {
-            "provider",
-            "decider",
-            "stt",
-            "stt_language",
-            "speak_replies",
-            "tts_backend",
-            "tts_voice",
-            "tts_speed",
-            "default_mode",
-            "allow_drive_mode",
-            "confirmations",
-            "max_width",
-            "jpeg_quality",
-            "max_turns",
-            "max_seconds",
-            "max_tokens",
-            "coordinate_space",
-            "talk_shortcut",
-            "hands_free",
-            "follow_up_seconds",
-            "tree_first",
-            "private_mode",
-            "private_app",
-            "app_notes_enabled",
-            "brain_host",
-            "brain_port",
-            "onboarding_complete",
-        }
-        for key in simple_fields:
-            if key in data:
-                setattr(cfg, key, data[key])
+        for f in fields(cls):
+            if f.name in data and f.name not in _TABLES:
+                setattr(cfg, f.name, data[f.name])
         if isinstance(data.get("base_urls"), dict):
             cfg.base_urls = {str(k): str(v) for k, v in data["base_urls"].items()}
         if isinstance(data.get("key_envs"), dict):
@@ -348,6 +348,8 @@ class Config:
 
             if shutil.which("agy") or (Path.home() / ".local/bin/agy").is_file():
                 cfg.provider = "agy:gemini-4-hydrogen"
+            elif shutil.which("codex") or (Path.home() / ".local/bin/codex").is_file():
+                cfg.provider = "chatgpt:default"
             else:
                 for vendor, default_spec in (
                     ("openrouter", "openrouter:google/gemini-3.5-flash-lite"),

@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import shell_ext
+from .env import is_wayland
 from .shell import is_terminal, launch_env
 
 # Chromium-based browsers fill their accessibility tree with page content only when told on the command line
@@ -173,18 +175,44 @@ def resolve_desktop_app(query: str, *, fuzzy: bool = True) -> DesktopApp | None:
             return app
     if not fuzzy:
         return None
-    # 4. Prefix / substring match
+    # 4. The start of a name, then of any word in it ("it" must not find "AriaBC Websites")
+    if len(q) < 3 or q in {"one", "the", "this", "that", "them", "these", "those", "its"}:
+        return None
     for app in apps:
         if app.name.lower().startswith(q) or app.desktop_id.lower().startswith(q):
             return app
+    word = re.compile(rf"\b{re.escape(q)}")
     for app in apps:
-        if q in app.name.lower() or (app.generic_name and q in app.generic_name.lower()):
+        if word.search(app.name.lower()) or (app.generic_name and word.search(app.generic_name.lower())):
             return app
     return None
 
 
+def _windows_wayland() -> list[RunningWindow]:
+    """Windows reported by Skydive's GNOME extension (empty without it)."""
+    if not shell_ext.available():
+        return []
+    return [
+        RunningWindow(
+            xid=w["id"],
+            pid=w["pid"],
+            title=w["title"],
+            wm_class=w["wm_class"],
+            app_name=w["app"] or w["wm_class"] or w["title"] or "Unknown",
+            x=w["x"],
+            y=w["y"],
+            width=w["width"],
+            height=w["height"],
+            active=w["active"],
+        )
+        for w in shell_ext.list_windows()
+    ]
+
+
 def list_running_windows() -> list[RunningWindow]:
-    """List visible EWMH desktop windows on X11, topmost first, with PID, WM_CLASS, title, and geometry."""
+    """List visible desktop windows, topmost first, with PID, window class, title, and geometry."""
+    if is_wayland():
+        return _windows_wayland()
     if not os.environ.get("DISPLAY"):
         return []
     try:
@@ -299,6 +327,8 @@ def work_window(app: str = "") -> RunningWindow | None:
 
 
 def _active_xid_x11() -> int:
+    if is_wayland():
+        return next((w.xid for w in _windows_wayland() if w.active), 0)
     if not os.environ.get("DISPLAY"):
         return 0
     try:
@@ -320,6 +350,8 @@ def list_override_popups() -> list[tuple[int, int, int, int, int]]:
     Returns `(xid, x, y, width, height)` tuples, excluding Skydive's own overlay/pill windows and
     tiny helper or full-screen compositor windows.
     """
+    if is_wayland():
+        return []
     if not os.environ.get("DISPLAY"):
         return []
     try:
@@ -356,6 +388,16 @@ def list_override_popups() -> list[tuple[int, int, int, int, int]]:
 
 
 def focus_window_x11(xid: int) -> bool:
+    """Bring a window to the front (on Wayland through the GNOME extension)."""
+    if is_wayland():
+        if not shell_ext.activate(xid):
+            return False
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            if _active_xid_x11() == xid:
+                return True
+            time.sleep(0.05)
+        return False
     if shutil.which("xdotool"):
         try:
             res = subprocess.run(

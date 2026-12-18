@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "workflows": [
+    {
+      "name": "Coding Agent Fix",
+      "triggers": ["fix tests with coding agent", "delegate code fix", "coding agent fix"],
+      "ask_if_missing": ["project folder", "coding agent (claude, codex, or agy)", "issue to fix"],
+      "defaults": {},
+      "steps": [
+        "Locate the requested project folder",
+        "Delegate the scoped prompt to the chosen coding agent inside that folder",
+        "Report the agent's summary and test result concisely"
+      ],
+      "notes": [
+        "Always pause for confirmation before delegating file edits to an external coding agent."
+      ]
+    }
+  ]
+}

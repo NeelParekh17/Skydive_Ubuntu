@@ -2,6 +2,9 @@
 - Push-to-Talk hotkey (default Ctrl+Space) press & release from any Ubuntu app
 - Emergency Kill Switch (Esc pressed twice within 1.0s)
 - User activity during Drive mode: a physical key press stops the agent, mouse use makes it wait
+
+Wayland shows apps neither keys nor the mouse. There the GNOME extension (see shell_ext) provides the talk
+shortcut, one stop shortcut (Ctrl+Shift+Esc) and the pointer position; other key presses stay unseen.
 """
 
 from __future__ import annotations
@@ -12,7 +15,9 @@ import time
 from typing import Callable
 
 from ..safety.killswitch import KillSwitch
+from .env import is_wayland
 from .keys import parse_combo
+from .shell_ext import KeyGrabs
 
 
 class GlobalInputMonitor:
@@ -37,7 +42,8 @@ class GlobalInputMonitor:
         synthetic_escape_ts_getter: Callable[[], float] | None = None,
     ):
         self.killswitch = killswitch
-        self.talk_keys = set(parse_combo(talk_shortcut) or ["control", "space"])
+        self._talk_combo = parse_combo(talk_shortcut) or ["control", "space"]
+        self.talk_keys = set(self._talk_combo)
         self.on_ptt_press = on_ptt_press
         self.on_ptt_release = on_ptt_release
         self.on_user_takeover = on_user_takeover
@@ -47,7 +53,8 @@ class GlobalInputMonitor:
         self._get_synth_escape_ts = synthetic_escape_ts_getter or self._get_synth_ts
         # Same for the mouse: the agent typing must not hide that the user is moving it
         self._get_synth_pointer_ts = synthetic_pointer_ts_getter or self._get_synth_ts
-        self.watch_takeover = False
+        self._watch_takeover = False
+        self._grabs: KeyGrabs | None = None
 
         self._thread: threading.Thread | None = None
         self._stop_flag = threading.Event()
@@ -61,6 +68,34 @@ class GlobalInputMonitor:
         self._last_xy: tuple[int, int] | None = None
         self._last_motion_ts = float("-inf")
         self.active = False
+
+    @property
+    def watch_takeover(self) -> bool:
+        return self._watch_takeover
+
+    @watch_takeover.setter
+    def watch_takeover(self, on: bool) -> None:
+        if on != self._watch_takeover and self._grabs is not None:
+            self._grabs.watch_mouse(on)
+        self._watch_takeover = on
+
+    def _start_wayland(self) -> bool:
+        def on_key(name: str, pressed: bool) -> None:
+            if name == "stop" and pressed:
+                self.killswitch.trigger("Emergency stop (Ctrl+Shift+Esc)")
+            elif name == "talk" and pressed != self._ptt_active:
+                self._ptt_active = pressed
+                if cb := self.on_ptt_press if pressed else self.on_ptt_release:
+                    cb()
+
+        grabs = KeyGrabs(on_key, lambda x, y: self._mouse_event((x, y)))
+        if not grabs.start():
+            return False
+        self._grabs = grabs
+        grabs.grab("talk", self._talk_combo)
+        grabs.grab("stop", ["control", "shift", "escape"])
+        self.active = True
+        return True
 
     def _mouse_event(self, xy: tuple[int, int], *, clicked: bool = False) -> None:
         """Tell the user's mouse use apart from our own and from tiny bumps."""
@@ -86,11 +121,15 @@ class GlobalInputMonitor:
     def set_talk_shortcut(self, shortcut: str) -> None:
         parsed = parse_combo(shortcut)
         if parsed:
-            self.talk_keys = set(parsed)
+            self._talk_combo, self.talk_keys = parsed, set(parsed)
+            if self._grabs is not None:
+                self._grabs.grab("talk", parsed)
 
     def start(self) -> bool:
         if self._thread and self._thread.is_alive():
             return True
+        if is_wayland():
+            return self._grabs is not None or self._start_wayland()
         if not os.environ.get("DISPLAY"):
             return False
         try:
@@ -220,6 +259,9 @@ class GlobalInputMonitor:
 
     def stop(self) -> None:
         self._stop_flag.set()
+        if self._grabs is not None:
+            self._grabs.stop()
+            self._grabs = None
         try:
             if self._local_display and self._ctx:
                 self._local_display.record_disable_context(self._ctx)

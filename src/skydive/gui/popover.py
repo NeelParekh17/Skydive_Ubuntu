@@ -6,6 +6,7 @@ from typing import Callable
 
 from ..config import Config
 from ..types import CompanionState, Mode, TaskStep
+from ..ubuntu.env import stop_shortcut
 from .qt_compat import (
     Key_Escape,
     PointingHand,
@@ -176,7 +177,7 @@ class CommandPopover(QtWidgets.QWidget):
         self.btn_stop.setObjectName("CircleStop")
         self.btn_stop.setIcon(make_icon("stop", "#FFFFFF", 13))
         self.btn_stop.setFixedSize(32, 32)
-        self.btn_stop.setToolTip("Stop (Esc ×2)")
+        self.btn_stop.setToolTip(f"Stop ({stop_shortcut()})")
         self.btn_stop.setCursor(PointingHand)
         self.btn_stop.setVisible(False)
         self.btn_stop.clicked.connect(self._on_stop)
@@ -223,16 +224,18 @@ class CommandPopover(QtWidgets.QWidget):
         text = self.txt_ask.text().strip()
         if not text:
             return
-        self.txt_ask.clear()
-        self.list_steps.clear()
+        if not self._running:  # a correction keeps the steps shown so far
+            self.list_steps.clear()
         self.list_steps.setVisible(True)
         self.adjustSize()
-        self._on_submit(text, self._current_mode)
+        if self._on_submit(text, self._current_mode) is not False:
+            self.txt_ask.clear()
 
-    def set_running(self, running: bool) -> None:
+    def set_running(self, running: bool, *, can_steer: bool = True) -> None:
         self._running = running
         self.btn_stop.setVisible(running)
-        self.btn_run.setVisible(not running)
+        self.btn_run.setVisible(not running or can_steer)
+        self.btn_run.setToolTip("Correct the running task" if running else "Send")
 
     def set_mic_active(self, active: bool) -> None:
         self.btn_mic.setObjectName("CircleMicActive" if active else "CircleMic")

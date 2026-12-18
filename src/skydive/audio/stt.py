@@ -159,9 +159,17 @@ class ParakeetOnnxSTT:
             opts.intra_op_num_threads = min(_CPU_THREADS, os.cpu_count() or 1)
             opts.log_severity_level = 3
             avail = ort.get_available_providers()
+            has_gpu = "CUDAExecutionProvider" in avail
+            if has_gpu:
+                try:
+                    import ctranslate2
+
+                    has_gpu = ctranslate2.get_cuda_device_count() > 0
+                except Exception:
+                    pass
             model = None
             dev = "cpu"
-            if "CUDAExecutionProvider" in avail:
+            if has_gpu:
                 try:
                     import numpy as np
 

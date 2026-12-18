@@ -49,6 +49,7 @@ def _make_fake_xtest():
 
 
 def test_snapshot_requests_bounds_window_id_static_labels_and_skips_closed_combo_list(monkeypatch):
+    monkeypatch.setattr("skydive.ubuntu.agent_desktop.is_wayland", lambda: False)
     b = AgentDesktopBridge()
     b.binary = "/usr/bin/agent-desktop"
     monkeypatch.setattr(

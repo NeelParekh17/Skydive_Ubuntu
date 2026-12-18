@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .atspi import window_origin_wayland
+from .env import is_wayland
 from ..types import ElementTable, UIElement
 
 _TEXT_ROLES = frozenset({"statictext", "label", "heading", "status", "paragraph"})
@@ -38,6 +40,7 @@ _CONTAINER_ROLES = frozenset(
     {"window", "frame", "dialog", "alert", "sheet", "group", "panel", "toolbar", "tabpanel", "tab", "scrollarea"}
 )
 _TOGGLE_ROLES = frozenset({"checkbox", "radiobutton", "switch", "togglebutton"})
+_OLD_UBUNTU = frozenset({"bionic", "focal", "jammy", "kinetic", "lunar", "mantic"})
 _TRIVIAL_LABEL = re.compile(r"^[\d:.,/%+\-\s]+$")
 
 
@@ -54,7 +57,24 @@ class ActionOutcome:
     surfaces: list[dict[str, Any]] = field(default_factory=list)
 
 
+def supports_agent_desktop(os_release: str) -> bool:
+    """False on Ubuntu older than 24.04 and systems based on it (Linux Mint 21, Pop!_OS 22.04, ...).
+
+    agent-desktop supports Ubuntu 24.04 and later. On 22.04, reading a LibreOffice 7.3 window with it
+    crashes LibreOffice, so unsaved work could be lost. Skydive's own AT-SPI reader does not do that.
+    """
+    info = dict(re.findall(r"""^(\w+)=["']?([^"'\n]*)""", os_release, re.M))
+    if info.get("ID") == "ubuntu" and (m := re.match(r"(\d+)\.(\d+)", info.get("VERSION_ID", ""))):
+        return (int(m[1]), int(m[2])) >= (24, 4)
+    return info.get("UBUNTU_CODENAME", "") not in _OLD_UBUNTU
+
+
 def find_agent_desktop_bin() -> str | None:
+    try:
+        if not supports_agent_desktop(Path("/etc/os-release").read_text(encoding="utf-8", errors="replace")):
+            return None
+    except OSError:
+        pass
     if p := shutil.which("agent-desktop"):
         return p
     local = Path.home() / ".local/bin/agent-desktop"
@@ -398,6 +418,14 @@ class AgentDesktopBridge:
                 _walk(menu_tree, ancestor="Open menu", dialog="Open menu", surface="menu")
 
         _walk(tree)
+        if is_wayland():
+            # Apps report positions inside their own window. Without a known window, none is better than a wrong one
+            origin = window_origin_wayland(target_pid, resolved_title)
+            for el in elements.values():
+                if origin is None or el.width <= 0:
+                    el.x = el.y = el.width = el.height = 0
+                else:
+                    el.x, el.y = el.x + origin[0], el.y + origin[1]
         truncated = (payload.get("complete") is False) or hit_cap
         return ElementTable(
             elements=elements,
