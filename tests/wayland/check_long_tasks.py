@@ -1,7 +1,7 @@
 """Long tasks with a real model. Each result is judged by files, form data or app state, not by what the model says.
 
     SKYDIVE_EXT=src/skydive/ubuntu/gnome_extension/skydive@skydive-ubuntu \\
-        tests/wayland/run.sh .venv/bin/python tests/wayland/check_long_tasks.py agy:gemini-4-hydrogen [task ...]
+        tests/wayland/run.sh .venv/bin/python tests/wayland/check_long_tasks.py agy:gemini-helium [task ...]
 """
 
 from __future__ import annotations

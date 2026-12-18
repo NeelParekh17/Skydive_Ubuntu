@@ -58,6 +58,12 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 # Curated starter presets shown in UI and `skydive models` (any custom model ID works too!)
 MODEL_PRESETS: list[dict[str, str]] = [
     {
+        "spec": "agy:gemini-helium",
+        "vendor": "agy",
+        "label": "Antigravity CLI — Gemini Helium",
+        "note": "Default: uses your signed-in `agy` CLI (no API key needed)",
+    },
+    {
         "spec": "agy:gemini-4-hydrogen",
         "vendor": "agy",
         "label": "Antigravity CLI — Gemini 4 Hydrogen",
@@ -347,7 +353,7 @@ class Config:
             import shutil
 
             if shutil.which("agy") or (Path.home() / ".local/bin/agy").is_file():
-                cfg.provider = "agy:gemini-4-hydrogen"
+                cfg.provider = "agy:gemini-helium"
             elif shutil.which("codex") or (Path.home() / ".local/bin/codex").is_file():
                 cfg.provider = "chatgpt:default"
             else:

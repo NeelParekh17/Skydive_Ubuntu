@@ -155,7 +155,7 @@ async def test_mid_task_steering_cancels_stale_plan_and_pivots():
                 yield 'open "Firefox"\n'
                 yield 'done "Should not finish turn 1"\n'
             else:
-                yield 'open "Calculator"\ndone "Opened Calculator."\n'
+                yield 'wait 10\ndone "Opened Calculator."\n'
 
     cfg = Config(provider="fake:demo", confirmations=False)
     agent = BrainAgent(cfg, provider=_SteerProvider(), memory=MemoryStore(None), fake=True)

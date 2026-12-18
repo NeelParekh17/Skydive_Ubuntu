@@ -77,7 +77,7 @@ What `skydive setup gpu` does:
 | **STT (Highest Accuracy)** | `local:large-v3-turbo` | `~/.cache/huggingface/hub/` | ~1.6 GB | Best for accents & app names; set `stt_language = "en"` |
 | **STT (Multilingual ONNX)** | `parakeet:v3` | `~/.cache/huggingface/hub/` | ~636 MB | 25 languages, fast on CPU |
 | **TTS (Neural Voice)** | Kokoro-82M ONNX | `~/.local/share/skydive/kokoro/` | ~338 MB (FP32) / ~92 MB (int8 CPU) | Uses CUDA when available, falls back to multi-threaded CPU |
-| **Planner (CLI, No Key)** | `agy:gemini-4-hydrogen` or `chatgpt:default` | Local signed-in `agy` / `codex` CLI | 0 MB | Zero API key required |
+| **Planner (CLI, No Key)** | `agy:gemini-helium` or `chatgpt:default` | Local signed-in `agy` / `codex` CLI | 0 MB | Zero API key required |
 | **Planner (Cloud API)** | `openrouter:…`, `gemini:…`, `anthropic:…`, `openai:…`, `deepseek:…` | Keys in GNOME Keyring (`skydive key set <vendor>`) | 0 MB | Explicit one-time consent disclosure |
 | **Planner (100% Local)** | `ollama:qwen3.5:9b` / `ollama:qwen2.5vl:7b` | Ollama local store | ~5–7 GB | Nothing leaves your computer |
 

@@ -4,6 +4,9 @@ All notable changes to **Skydive Ubuntu** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Gemini Helium is the default model** for new installs with a signed-in `agy` CLI (was Gemini 4 Hydrogen). Existing settings are kept.
+
 ### Added
 - **Native GNOME Wayland support**: XDG Desktop Portal (`ScreenCast` + `RemoteDesktop`) over PipeWire with persisted `restore_token` (`0600`), bundled GNOME Shell extension (`skydive@skydive-ubuntu`) for window listing, focus/close, pointer tracking, temporary clipboard for Unicode pasting, and global shortcuts (`Ctrl+Space` talk, `Ctrl+Shift+Esc` emergency stop), plus `skydive setup wayland`.
 - **Automatic Privacy Shield**: masks password managers (KeePassXC, Bitwarden, 1Password, Seahorse, etc.), separate `polkit`/sudo prompt windows, and user-configured window titles out of screenshots and blocks agent input while a protected window is active.

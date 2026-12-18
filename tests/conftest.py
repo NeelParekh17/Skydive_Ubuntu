@@ -16,3 +16,15 @@ def _clean_up():
     import shutil
 
     shutil.rmtree(_HOME, ignore_errors=True)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _one_qt_app():
+    """Keep one Qt application for all tests: dropping it after one test and creating another can crash Qt."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from skydive.gui.qt_compat import QtWidgets
+    except ImportError:
+        yield None
+        return
+    yield QtWidgets.QApplication.instance() or QtWidgets.QApplication(["skydive-tests"])

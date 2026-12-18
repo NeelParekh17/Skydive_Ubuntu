@@ -2,7 +2,7 @@
 
 Runs either Skydive's self-contained 20-task suite (`src/skydive/benchmarks/ubuntu_20_tasks.json`) or
 external OSWorld JSON task files (`--osworld <file_or_dir>`) against any live provider
-(`agy:gemini-4-hydrogen`, `chatgpt:default`, `gemini:...`, `ollama:...`, etc.).
+(`agy:gemini-helium`, `chatgpt:default`, `gemini:...`, `ollama:...`, etc.).
 
 Every task executes inside an isolated temporary workdir with fresh MemoryStore and
 WorkflowStore instances so the user's saved config, memory, and workflows are never touched.
@@ -601,7 +601,7 @@ async def _run_single_task(
 async def run_suite_async(
     *,
     suite_path: Path = DEFAULT_SUITE_PATH,
-    provider_spec: str = "agy:gemini-4-hydrogen",
+    provider_spec: str = "agy:gemini-helium",
     categories: set[str] | None = None,
     limit: int = 0,
     fake: bool = False,

@@ -62,7 +62,7 @@ skydive gui               # Launch the Ubuntu desktop app + GNOME tray + overlay
 
 | Prefix | Backend | Notes |
 |---|---|---|
-| `agy:<model>` | **Google Antigravity CLI** (`agy:gemini-4-hydrogen`, `agy:gemini-4-carbon`, `agy:gemini-4-neon`) | Uses your signed-in local `agy` CLI (warm subprocess). No API key needed. |
+| `agy:<model>` | **Google Antigravity CLI** (`agy:gemini-helium` (default), `agy:gemini-4-hydrogen`, `agy:gemini-4-carbon`, `agy:gemini-4-neon`) | Uses your signed-in local `agy` CLI (warm subprocess). No API key needed. |
 | `chatgpt:<model>` / `codex:<model>` | **OpenAI Codex CLI** (`chatgpt:default`) | Uses your signed-in local `codex` CLI in read-only ephemeral mode. No API key needed. |
 | `openrouter:<model>` | **OpenRouter** (200+ vision models) | Built-in live model browser in GUI. |
 | `gemini:<model>` / `anthropic:<model>` / `openai:<model>` | **Direct Cloud APIs** | Streaming SSE; API keys stored in Ubuntu GNOME Keyring (`skydive key set <vendor>`). |

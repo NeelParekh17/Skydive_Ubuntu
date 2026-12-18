@@ -7,7 +7,7 @@ skydive bench                                                    # Local latency
 skydive bench --json                                             # Machine-readable JSON output
 skydive bench --fake --json                                      # Headless / CI mode
 skydive bench --suite ubuntu20 --provider chatgpt:default --json # Fixed 20-task OSWorld-format Ubuntu suite
-skydive bench --osworld path/to/osworld/examples/os/ --provider agy:gemini-4-hydrogen --json
+skydive bench --osworld path/to/osworld/examples/os/ --provider agy:gemini-helium --json
 ```
 
 ---
@@ -34,6 +34,7 @@ invoice carried through browser, Calculator and Text Editor, and sorting files.
 
 | Provider | Result | Time per task |
 |---|---:|---:|
+| **`agy:gemini-helium`** (default) | **6/6** in one run | 28–98 s, 3–9 turns |
 | **`agy:gemini-4-hydrogen`** | **6/6** in each of the last three runs (5/6 before the fixes) | 19–112 s, 2–9 turns |
 | **`agy:gemini-4-hydrogen`** with the browser bridge | **3/3** (form, shop, invoice) | 31–85 s |
 | **`chatgpt:default`** | **3/6** (form, report, editor) at its best; results vary between runs | 33–81 s |

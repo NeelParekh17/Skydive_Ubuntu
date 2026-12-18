@@ -25,6 +25,7 @@ def _sample_frame() -> Frame:
 def test_provider_registry_supports_any_vendor():
     cfg = Config()
     for spec in (
+        "agy:gemini-helium",
         "agy:gemini-4-hydrogen",
         "agy:gemini-4-neon",
         "openai:gpt-4.1-mini",

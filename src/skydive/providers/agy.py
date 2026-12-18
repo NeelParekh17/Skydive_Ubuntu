@@ -28,9 +28,11 @@ from .base import ProviderError, StreamTiming
 # Friendly short aliases accepted after `agy:`
 MODEL_ALIASES: dict[str, tuple[str, str]] = {
     "default": ("", "low"),
+    "helium": ("gemini-helium", "low"),
     "hydrogen": ("gemini-4-hydrogen", "low"),
     "carbon": ("gemini-4-carbon", "low"),
     "neon": ("gemini-4-neon", "low"),
+    "gemini-helium": ("gemini-helium", "low"),
     "gemini-4-hydrogen": ("gemini-4-hydrogen", "low"),
     "gemini-4-carbon": ("gemini-4-carbon", "low"),
     "gemini-4-neon": ("gemini-4-neon", "low"),
@@ -112,8 +114,8 @@ class AgyProvider:
     # Gemini 4 models output 0-1000 normalized grid coordinates natively
     coordinate_space = NORM1000
 
-    def __init__(self, model: str = "gemini-4-hydrogen"):
-        self.model = (model or "gemini-4-hydrogen").strip()
+    def __init__(self, model: str = "gemini-helium"):
+        self.model = (model or "gemini-helium").strip()
         self.name = f"agy:{self.model}"
         self.timing = StreamTiming()
         self._keep_warm = False
@@ -278,4 +280,4 @@ class AgyProvider:
 
 
 def create(model: str, config) -> AgyProvider:
-    return AgyProvider(model or "gemini-4-hydrogen")
+    return AgyProvider(model or "gemini-helium")
