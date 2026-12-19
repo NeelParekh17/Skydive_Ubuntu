@@ -4,6 +4,26 @@ All notable changes to **Skydive Ubuntu** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-19
+
+**Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.1_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.1_amd64.deb`. It downloads the Python packages it needs, so it takes a few minutes and needs internet.
+
+### Changed
+- **Talk over Skydive**: when you start to speak, it stops speaking and listens (`barge_in`, now on by default). Before, everything said while it spoke was lost, also the first half of a sentence that its reply had cut into. Skydive subtracts what the speakers play from the microphone. Known limit: an echo can still make it cut its own reply short now and then; a headset avoids that.
+- A spoken reply waits until you have finished talking. The spoken question before a risky step is now "Should I do that?", so that an echo of it can never count as a yes.
+- **Faster voice**: speech is transcribed during the pause, so a request starts about 0.75 s after you stop talking (was 1.24 s). Short built-in commands such as "scroll down" no longer wait for the full pause.
+
+### Fixed
+- During a spoken task, everything said before its first action was ignored without "Hey Skydive". It is now the next request, or a correction if it sounds like one ("no, the other one").
+- Complete requests such as "log in", "zoom in" or "open that" waited four seconds for more words.
+- The spoken answer to a question was skipped when the next request was already waiting.
+- "Not this, stop, stop" was taken as a new request instead of a stop.
+- Other people talking nearby no longer hold a spoken request open (it could take about 20 seconds).
+- Words said after a longer pause, up to 2 seconds, are added to the request instead of being dropped.
+- A spoken reply could fail when two were prepared at the same moment.
+- The next request was ignored while Skydive was still checking a task that already looked finished. After a spoken task has done something on screen, you can say the next request without "Hey Skydive": it is shown as "Next: …" and starts as soon as the check ends. The model is told that you are waiting, so it does not add extra steps.
+- A correction given at the very end of a task could be lost, and a new request given during a task had to share that task's time limit.
+
 ## [0.2.0] - 2026-12-18
 
 **Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.0_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.0_amd64.deb`. It downloads the Python packages it needs, so it takes a few minutes and needs internet.

@@ -11,15 +11,16 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Callable
 
 from ..audio.handsfree import HandsFreeListener, StopSpotter, VoiceRouter, is_local_stt, is_stop, stop_word_stt
-from ..audio.recorder import MicRecorder
+from ..audio.recorder import MicRecorder, playback_command
 from ..audio.stt import get_stt
 from ..audio.spoken import spoken_result
 from ..audio.tts import LocalSpeaker, preload_tts
 from ..brain.loop import BrainAgent, RunCallbacks
 from ..chat_store import ChatMessage
-from ..config import Config
+from ..config import Config, data_dir
 from ..consent import format_disclosure, record_consent, unaccepted_services
 from ..safety.gate import Verdict
 from ..types import CompanionState, Message, Mode, OverlayShape
@@ -34,6 +35,10 @@ from .replay import ReplayDialog
 from .sandbox import PracticeSandboxWindow
 from .settings import SettingsDialog
 from .theme import DARK_QSS, STATE_COLORS, make_app_icon
+
+# Spoken before a risky step. It must not hold a word that means yes: the microphone is on and may catch an echo of it.
+ASK = "Should I do that?"
+HOLD_REPLY_S = 8.0  # a reply waits this long for the user to finish talking
 
 
 def play_chime() -> None:
@@ -64,7 +69,7 @@ class _QtSignalBridge(QtCore.QObject):
     transcript_ready = QtCore.pyqtSignal(str, float)
     system_notice = QtCore.pyqtSignal(str)
     ptt_pressed = QtCore.pyqtSignal()
-    voice_heard = QtCore.pyqtSignal(str, float)
+    voice_heard = QtCore.pyqtSignal(str, float, bool)
     stop_heard = QtCore.pyqtSignal()
     voice_timeout = QtCore.pyqtSignal(str)
     ptt_released = QtCore.pyqtSignal()
@@ -119,6 +124,7 @@ class SkydiveDesktopApp:
         self._voice_task = False  # the running task was spoken hands-free, so follow-ups are welcome
         self._spoken_task = False  # the running task was spoken in any way (also push-to-talk)
         self._task_started = 0.0
+        self._line_seq = 0  # the latest line to be spoken; older ones still waiting are dropped
         self._said = ""  # the model's own spoken line, said when the task ends
 
         # Transparent Overlay, Answer Card, Confirmation Pill, Sandbox
@@ -350,7 +356,28 @@ class SkydiveDesktopApp:
             stop_reason=(ks.reason or "Stopped") if ks.stopped else "",
         )
         if line and not screen_locked():
-            self.speaker.speak(line)
+            self._speak_when_quiet(line, still=lambda: not self._running)
+
+    def _speak_when_quiet(self, line: str, *, force: bool = False, still: Callable[[], bool] = lambda: True) -> None:
+        """Say `line`, but never over the user: wait until they have finished, and drop it if it no longer matters."""
+        self._line_seq += 1
+        seq = self._line_seq
+        give_up = time.monotonic() + HOLD_REPLY_S  # a TV in the room must not hold back a question forever
+
+        if not line:
+            return
+
+        def attempt() -> None:
+            if seq != self._line_seq or self._quitting or not still():
+                return  # something newer is to be said, or the user has moved on
+            lst = self.listener
+            talking = lst is not None and bool(getattr(lst, "speaking", False) or getattr(lst, "pending", 0))
+            if talking and time.monotonic() < give_up:
+                QtCore.QTimer.singleShot(100, attempt)
+            elif force or not talking:
+                self.speaker.speak(line, force=force)
+
+        attempt()
 
     def _on_model_changed(self, _spec: str) -> None:
         self._reconfigure_agent()
@@ -512,11 +539,12 @@ class SkydiveDesktopApp:
 
     def _start_listener(self) -> None:
         stt = get_stt(self.config.stt, self.config)
-        barge_in = bool(self.config.barge_in)
+        playback = playback_command() if self.config.barge_in else None
+        barge_in = playback is not None
 
         def muted() -> bool:
-            """Not listening to itself: only echo cancellation makes it safe to listen while Skydive speaks."""
-            return self.mic.is_recording or (self.speaker.speaking and not (barge_in and self.speaker.echo_cancelled))
+            """Not listening to itself: without knowing what the speakers play, it is deaf while Skydive speaks."""
+            return self.mic.is_recording or (self.speaker.speaking and not barge_in)
 
         def transcribe(pcm: bytes, rate: int) -> str:
             return asyncio.run(asyncio.wait_for(stt.transcribe(pcm, rate), timeout=30.0))
@@ -527,11 +555,17 @@ class SkydiveDesktopApp:
             on_tick=self._voice_tick,
             on_error=self.bridge.system_notice.emit,
             is_muted=muted,
-            quick_replies=lambda: (self._running or self.confirm_pill.waiting) and not self.voice.armed,
+            quick_replies=lambda: (
+                self.confirm_pill.waiting or (self._running and not self._takes_next())
+            ) and not self.voice.armed,
+            is_complete=self.voice.complete,
             on_level=lambda lvl: self.voice.listening and self.bridge.voice_level.emit(lvl),
-            on_speech_start=(self.speaker.stop if barge_in else None),
-            echo_cancel=True,
-            use_cancelled=barge_in,
+            on_speech_start=(self.speaker.stop if barge_in else None),  # the user talks: be quiet and listen
+            own_speech=lambda: self.speaker.text if self.speaker.speaking else "",
+            own_audible=lambda: self.speaker.audible,
+            playback=playback,
+            echo_cancel=True,  # for StopSpotter; the listener removes Skydive's voice itself, see audio/echo.py
+            use_cancelled=False,
         )
         self.listener.start()
         self.spotter = StopSpotter(
@@ -542,10 +576,22 @@ class SkydiveDesktopApp:
         )
         self.spotter.start()
         self.speaker.sink = self.listener.echo_cancel_sink
-        if barge_in and not self.speaker.sink:
+        if self.config.barge_in and not barge_in:
             self.main_window.show_system_notice(
-                "Interrupting Skydive by voice is off: the sound server has no echo cancellation."
+                "Talking over Skydive is off: it needs `parecord` (sudo apt install pulseaudio-utils)."
             )
+
+    def _takes_next(self) -> bool:
+        """During a spoken task the conversation stays open: what is said is the next request or a correction, also
+        without the wake phrase. It must count from the first second on, or the user talks to a deaf assistant."""
+        return (
+            self._running
+            and self._voice_task
+            and not self._chatting
+            and self.config.hands_free
+            and self.config.follow_up_seconds > 0
+            and not self.agent.killswitch.stopped
+        )
 
     def _stop_listener(self) -> None:
         self._one_shot = False
@@ -589,16 +635,25 @@ class SkydiveDesktopApp:
         if self._one_shot:
             self._stop_listener()
 
-    def _ui_voice_heard(self, text: str, stt_ms: float) -> None:
+    def _ui_voice_heard(self, text: str, stt_ms: float, continues: bool = False) -> None:
         if self.listener is None:
             return
-        action, said = self.voice.route(text, busy=self._running, confirming=self.confirm_pill.waiting)
+        action, said = self.voice.route(
+            text,
+            busy=self._running,
+            confirming=self.confirm_pill.waiting,
+            continues=continues,
+            take_next=self._takes_next(),
+        )
+        self._note_voice(action, text, stt_ms)
         if action == "ignore":
             return  # not for Skydive: dropped, never logged
         if not self._one_shot and screen_locked():
             self.voice.disarm()
             self._ui_voice_timeout("")
             return  # nobody should be able to talk to a locked computer
+        if action == "unsure" and self._running:
+            return  # the task's own state stays on screen
         if action == "unsure":
             self._show_armed(f"Heard “{said[:30]}”, not sure what to do with it")  # shown only, never logged
         elif action == "no" and not self.confirm_pill.waiting:
@@ -609,7 +664,7 @@ class SkydiveDesktopApp:
             self._voice_stop()
         elif action == "ask":
             self._show_armed(f"“{said[:40]}”: yes or no?")
-            self.speaker.speak("Yes or no?", force=True)
+            self._speak_when_quiet(ASK, force=True)
         elif action == "armed":
             self._show_armed(f"{said[-30:]} …" if said else "Listening…")
             play_chime()
@@ -625,6 +680,22 @@ class SkydiveDesktopApp:
             self._ui_voice_timeout("")
             self._voice_command(said, stt_ms)
 
+    def _note_voice(self, action: str, text: str, stt_ms: float) -> None:
+        """What became of each thing heard, to find out why something was missed. Never the words themselves."""
+        if self.fake:
+            return
+        path = data_dir() / "voice.log"
+        try:
+            if path.exists() and path.stat().st_size > 200_000:
+                path.write_text("")
+            with path.open("a") as f:
+                f.write(
+                    f"{time.strftime('%F %T')} {action} words={len(text.split())} stt_ms={stt_ms:.0f} busy={int(self._running)} "
+                    f"voice_task={int(self._voice_task)} following={int(self.voice.following)} speaking={int(self.speaker.speaking)}\n"
+                )
+        except OSError:
+            pass
+
     def _voice_stop(self) -> None:
         """Said "stop": silence at once, and the running task ends."""
         spoken_task = self._voice_task
@@ -636,8 +707,10 @@ class SkydiveDesktopApp:
     def _voice_command(self, text: str, stt_ms: float) -> None:
         self.popover.add_log(f"Voice ({stt_ms:.0f} ms): “{text}”")
         if self._running:
-            self._next_voice_task = text  # starts when the current task ends
-            self._ui_state(CompanionState.WORKING, "Next: " + text[:30])
+            # Starts when the current task ends; a second sentence belongs to it as well
+            self._next_voice_task = f"{self._next_voice_task.rstrip(' .')}. {text}" if self._next_voice_task else text
+            self.agent.next_waiting = True
+            self._ui_state(CompanionState.WORKING, "Next: " + self._next_voice_task[:30])
             return
         self._start_voice_task(text, stt_ms)
 
@@ -648,6 +721,7 @@ class SkydiveDesktopApp:
     def _end_follow_up(self) -> None:
         """Esc twice, Stop or taking over the mouse also ends listening without the phrase (any thread)."""
         self._voice_task = False
+        self._next_voice_task = ""
         if self.voice.follow_until:
             self.voice.disarm()
             self.bridge.voice_timeout.emit("")
@@ -762,7 +836,7 @@ class SkydiveDesktopApp:
     ) -> None:
         self.confirm_pill.ask(cmd_desc, reason, resolve_cb, timeout_s=60, anchor=anchor, preview=preview)
         if self.listener is not None and self.config.hands_free:
-            self.speaker.speak(f"{reason[:280]} Yes or no?", force=True)
+            self._speak_when_quiet(f"{reason[:280]} {ASK}", force=True, still=lambda: self.confirm_pill.waiting)
 
     def _ui_run_finished(self, ok: bool, summary: str, answer_text: str) -> None:
         self._running = self._chatting = False
@@ -773,9 +847,19 @@ class SkydiveDesktopApp:
         reply = (answer_text or summary).strip()
         was_voice, self._voice_task = self._voice_task, False
         hands_free = self.listener is not None and self.config.hands_free
+        late = self.agent.take_unread_steering()
+        if late and not self.agent.killswitch.stopped:
+            # A correction that arrived after the task had ended, but before this window knew
+            if self.submit_task(late, self._current_mode):
+                self._voice_task = was_voice
+                self._spoken_task = was_voice
+                return
         if self._next_voice_task:
             text, self._next_voice_task = self._next_voice_task, ""
             self._start_voice_task(text, 0.0)
+            if answer_text and ok and was_voice and self.speaker.enabled and not screen_locked():
+                # The user asked something: the next task must not swallow the answer
+                self._speak_when_quiet(spoken_result(True, summary, answer_text, by_voice=True))
             return
         self._speak_result(ok, summary, answer_text)
         follow = hands_free and was_voice and self.config.follow_up_seconds > 0

@@ -120,6 +120,14 @@ def _recorder_command(*, echo_cancel: bool = False) -> list[str]:
     raise RuntimeError("No audio recorder found on Ubuntu (expected `parecord` or `arecord`).")
 
 
+def playback_command() -> list[str] | None:
+    """Records what the speakers play, in the format of the microphone; None if this sound system cannot."""
+    if not shutil.which("parecord"):
+        return None
+    cmd = ["parecord", "--raw", f"--rate={SAMPLE_RATE}", "--format=s16le", f"--channels={CHANNELS}", "--latency-msec=40"]
+    return [*cmd, "--device=@DEFAULT_MONITOR@"]
+
+
 class MicRecorder:
     """Push-to-talk & VAD audio capture over PipeWire/PulseAudio."""
 

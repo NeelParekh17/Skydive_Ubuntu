@@ -1,0 +1,74 @@
+"""Skydive must hear the user while it talks, and never take its own voice for the user's."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from skydive.audio.echo import BLOCK, EchoCanceller
+from skydive.audio.handsfree import FRAME_BYTES, Segmenter
+
+
+def _talk(seconds: float, seed: int) -> np.ndarray:
+    """Noise that comes and goes like syllables."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * 16000)
+    noise = np.convolve(rng.standard_normal(n), np.ones(4) / 4)[:n]
+    return noise * (0.25 + np.abs(np.sin(np.arange(n) / 16000 * 2 * np.pi * 2.3))) * 0.08
+
+
+def _pcm(x: np.ndarray) -> bytes:
+    return (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+def _room(played: np.ndarray, gain: float) -> np.ndarray:
+    n = 3200
+    path = np.random.default_rng(5).standard_normal(n) * np.exp(-6.9 * np.arange(n) / n) * 0.1
+    path[0] = 1.0
+    return np.convolve(played, np.concatenate([np.zeros(900), path]))[: len(played)] * gain
+
+
+def _run(mic: np.ndarray, played: np.ndarray) -> tuple[np.ndarray, list[bool]]:
+    ec, out, user = EchoCanceller(), [], []
+    for i in range(0, len(mic) - BLOCK + 1, BLOCK):
+        out.append(np.frombuffer(ec.process(_pcm(mic[i : i + BLOCK]), _pcm(played[i : i + BLOCK])), "<i2") / 32768)
+        user.append(ec.user)
+    return np.concatenate(out), user
+
+
+def test_own_voice_is_removed_and_the_user_is_kept():
+    played = _talk(8, 1)
+    user = np.zeros_like(played)
+    user[5 * 16000 : 7 * 16000] = _talk(2, 2)
+    for gain in (0.2, 1.0):
+        out, heard = _run(_room(played, gain) + user, played)
+        frame = 16000 / BLOCK
+        assert not any(heard[: int(4.9 * frame)])
+        assert np.mean(heard[int(5.1 * frame) : int(6.9 * frame)]) > 0.6
+        part = slice(5 * 16000, 7 * 16000)
+        assert np.corrcoef(out[part], user[part])[0, 1] > 0.8
+
+
+def test_silence_from_the_speakers_leaves_the_microphone_alone():
+    mic = _talk(1, 3)
+    out, heard = _run(mic, np.zeros_like(mic))
+    assert all(heard) and np.abs(out - mic[: len(out)]).max() < 1e-3
+
+
+def test_speech_over_skydive_needs_more_proof_than_usual():
+    loud, quiet = b"\x00\x20" * (FRAME_BYTES // 2), b"\0" * FRAME_BYTES
+
+    def prob(frame):
+        return 1.0 if max(frame) else 0.0
+
+    seg = Segmenter(prob)
+    for _ in range(4):
+        seg.feed(loud, over_speech=True)
+    assert not seg.active  # a click
+    for _ in range(12):
+        seg.feed(quiet, over_speech=True)
+    for _ in range(30):
+        seg.feed(loud, over_speech=True, user=False)
+    assert not seg.active  # its own voice
+    for _ in range(6):
+        seg.feed(loud, over_speech=True)
+    assert seg.active

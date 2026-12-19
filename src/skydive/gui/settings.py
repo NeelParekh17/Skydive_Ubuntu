@@ -262,7 +262,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_privacy_shield.setChecked(bool(self.config.privacy_shield))
         lay.addWidget(self.chk_privacy_shield)
 
-        self.chk_barge_in = QtWidgets.QCheckBox("Voice Barge-In (interrupt speech; uses echo cancellation)")
+        self.chk_barge_in = QtWidgets.QCheckBox("Voice Barge-In (Skydive goes quiet and listens when you talk)")
         self.chk_barge_in.setChecked(bool(self.config.barge_in))
         lay.addWidget(self.chk_barge_in)
 

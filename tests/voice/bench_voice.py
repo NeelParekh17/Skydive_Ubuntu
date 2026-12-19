@@ -161,24 +161,24 @@ class Room:
 closed_at: list[float] = []  # when each utterance of the last clip was taken as finished, in seconds
 
 
-def utterances(pcm: bytes, detector: Segmenter) -> list[bytes]:
+def utterances(pcm: bytes, detector: Segmenter) -> list[tuple[bytes, bool]]:
     detector.reset()
     closed_at.clear()
     pcm += b"\0" * (-len(pcm) % FRAME_BYTES)
     out = []
     for i in range(0, len(pcm), FRAME_BYTES):
         if u := detector.feed(pcm[i : i + FRAME_BYTES]):
-            out.append(u)
+            out.append((u, detector.continued))
             closed_at.append((i + FRAME_BYTES) / 32000)
     return out
 
 
-def hear(pcm: bytes, detector: Segmenter, stt, *, busy: bool = False) -> tuple[list[tuple[str, str]], list[str]]:
+def hear(pcm: bytes, detector: Segmenter, stt, *, busy: bool = False, working: bool = False) -> tuple[list[tuple[str, str]], list[str]]:
     router, acts, texts = VoiceRouter(), [], []
-    for u in utterances(pcm, detector):
+    for u, continues in utterances(pcm, detector):
         if text := stt(u, RATE):
             texts.append(text)
-            acts.append(router.route(text, busy=busy))
+            acts.append(router.route(text, busy=busy or (working and any(a == "command" for a, _ in acts)), continues=continues))
     if router.armed and (held := router._held):
         acts.append(("command", held))
     return acts, texts
@@ -296,11 +296,19 @@ def main() -> None:
         for voice in VOICES:
             for one, two, key in PAUSED:
                 x = np.concatenate([say(one, voice), np.zeros(int(gap * RATE), "float32"), say(two, voice)])
-                acts, _ = hear(room(x, None), detector, stt)
-                first = next((s for act, s in acts if act in {"command", "ask"}), "")
-                whole += key in norm(first)
+                acts, _ = hear(room(x, None), detector, stt, working=True)
+                whole += key in norm(" ".join(s for act, s in acts if act in {"command", "ask", "steer"}))
         res["pauses"][f"{gap:.1f} s"] = {"tried": len(VOICES) * len(PAUSED), "kept_whole": whole}
     print("pauses", res["pauses"], flush=True)
+    whole = 0
+    for voice in VOICES:  # people often end a sentence much more quietly than they began it
+        for text, details in COMMANDS[18:]:
+            x = say(f"Hey Skydive, {text}.", voice).copy()
+            x *= np.interp(np.arange(len(x)) / len(x), [0, 0.5, 1], [1, 1, 0.3])
+            acts, _ = hear(room(x, None), detector, stt)
+            whole += details_ok(details, next((s for act, s in acts if act in {"command", "ask"}), ""))
+    res["fading_voice"] = {"tried": len(VOICES) * len(COMMANDS[18:]), "details_right": whole}
+    print("fading voice", res["fading_voice"], flush=True)
 
     lead, times, gone = 0.7, [], 0
 
@@ -308,7 +316,7 @@ def main() -> None:
         def tick() -> None:
             first[0] = first[0] or time.monotonic() - 8 * FRAME_BYTES / 32000  # the first tick comes after 8 frames
 
-        h = HandsFreeListener(transcribe=stt, on_text=callback, on_tick=tick, command=cmd)
+        h = HandsFreeListener(transcribe=stt, on_text=callback, on_tick=tick, command=cmd, is_complete=VoiceRouter().complete)
         h.start()
         return h
 

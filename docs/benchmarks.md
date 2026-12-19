@@ -102,20 +102,21 @@ Measured directly with `skydive bench --json` and live component harnesses on Ub
 
 ## Voice and speed without the model
 
-Measured on 18 December 2026 on Ubuntu 24.04.4 (Ryzen 7 6800H, RTX 3050 Ti 4 GB).
+Measured on 18 December 2026 on Ubuntu 24.04.4 (Ryzen 7 6800H, RTX 3050 Ti 4 GB). Voice was measured with version 0.2.1, speed with 0.2.0.
 
 **Voice** (`.venv/bin/python tests/voice/bench_voice.py`): 36 commands in 6 Kokoro voices, speech model `local:large-v3-turbo`.
 Generated speech is clearer than real people, so expect lower results in daily use. `--recordings DIR` tests your own voice.
 
 | | Quiet | People talking, 15 dB below the speaker | People talking, 8 dB below |
 |---|---|---|---|
-| "Hey Skydive" heard and acted on | 216 / 216 | 216 / 216 | 214 / 216 |
-| Important details right | 205 / 216 | 186 / 216 | 169 / 216 |
-| Median wait until the request counts as finished | 0.83 s | 0.88 s | 21.3 s |
+| "Hey Skydive" heard and acted on | 216 / 216 | 215 / 216 | 211 / 216 |
+| Important details right | 206 / 216 | 190 / 216 | 170 / 216 |
+| Median wait until the request counts as finished | 0.78 s | 0.82 s | 0.84 s |
 
 - Wrong activations from ordinary talk: 0 of 168.
-- End of speech to text: 1.24 s median in quiet.
-- Known limits: loud talk nearby keeps a request open; a pause of 1 s or more splits a request (only the first half is acted on);
+- End of speech to text: 0.75 s median in quiet (18 tries; 1.24 s in 0.2.0).
+- A pause in the middle of a request: all 60 requests with a 0.4 or 0.7 s pause were kept whole, and 48 of 60 with a 1 or 1.5 s pause (none in 0.2.0).
+- Known limits: a few requests are missed when people talk loudly nearby; a pause over 2 seconds ends a request;
   the fast "stop" listener missed 3 of 24.
 
 **Speed** (`tests/wayland/run.sh .venv/bin/python tests/wayland/bench_speed.py`): a scripted model answers at once, in a separate

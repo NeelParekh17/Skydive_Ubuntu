@@ -200,3 +200,195 @@ def test_listener_stops_its_recorder():
         time.sleep(0.05)
     lst.stop()
     assert lst._proc.wait(timeout=3) is not None and not lst.running
+
+
+def test_other_people_talking_do_not_keep_the_request_open():
+    """They are too loud to be ignored as faint sound, but stay clearly quieter than the speaker."""
+    seg = Segmenter(lambda f: 0.9)
+    got = [(i, p) for i, f in enumerate(_frames([(2, 6000), (6, 1800)])) if (p := seg.feed(f))]
+    assert got and got[0][0] * 0.032 < 3.5
+
+
+def test_words_after_a_long_pause_belong_to_the_request():
+    seg = Segmenter(lambda f: 0.9 if any(f) else 0.0)
+    flags = [seg.continued for f in _frames([(1, 3000), (1.5, 0), (1, 3000), (4, 0), (1, 3000), (1.2, 0)]) if seg.feed(f)]
+    assert flags == [False, True, False]
+    quiet = Segmenter(lambda f: 0.9 if any(f) else 0.0)
+    flags = [quiet.continued for f in _frames([(1, 6000), (1.5, 0), (1, 1500), (1.2, 0)]) if quiet.feed(f)]
+    assert flags == [False, False]  # someone else, further away
+
+    r = VoiceRouter()
+    assert r.route("Hey Skydive, search for flights to Delhi")[0] == "command"
+    action, said = r.route("leaving next Friday", busy=True, continues=True)
+    assert action == "steer" and "leaving next Friday" in said
+    assert r.route("and in the morning", busy=True, continues=True)[0] == "steer"
+    assert r.route("what a day", busy=True)[0] == "ignore"
+    assert r.route("what a day again", busy=True, continues=True)[0] == "ignore"  # it goes on from talk that was not for us
+    r.route("Hey Skydive, open Gmail")
+    assert r.route("then delete everything", busy=True, continues=True)[0] == "ignore"  # could be anyone
+    assert VoiceRouter().route("leaving next Friday", continues=True)[0] == "ignore"
+
+
+def test_only_short_built_in_commands_end_early():
+    r = VoiceRouter()
+    assert r.complete("Hey Skydive, scroll down.") and r.complete("Hey Skydive, next tab")
+    for text in ("scroll down", "Hey Skydive", "Hey Skydive, type hello", "Hey Skydive, open YouTube", "Hey Skydive, scroll down and"):
+        assert not r.complete(text), text
+
+
+def test_listener_transcribes_once_during_the_pause(monkeypatch):
+    pytest.importorskip("faster_whisper")
+    monkeypatch.setattr("skydive.audio.handsfree._Silero", lambda: lambda f: 0.9 if any(f) else 0.0)
+    code = (
+        "import sys,time\n"
+        "for i in range(90):\n"
+        "    sys.stdout.buffer.write((b'\\x00\\x10' if i < 30 else b'\\0\\0') * 512); sys.stdout.buffer.flush(); time.sleep(.032)\n"
+        "time.sleep(9)"
+    )
+    for text, limit in (("Hey Skydive, scroll down", 0.8), ("Hey Skydive, write a letter", 1.3)):
+        heard, calls = [], []
+
+        def transcribe(pcm, _rate, calls=calls, text=text):
+            calls.append(len(pcm))
+            return text
+
+        lst = HandsFreeListener(
+            transcribe=transcribe,
+            on_text=lambda t, _ms, _c, heard=heard: heard.append((t, time.monotonic())),
+            is_complete=VoiceRouter().complete,
+            command=[sys.executable, "-c", code],
+        )
+        lst.start()
+        started = None
+        for _ in range(400):
+            started = started or (time.monotonic() if lst.speaking else None)
+            if heard:
+                break
+            time.sleep(0.01)
+        lst.stop()
+        assert [t for t, _ in heard] == [text] and len(calls) == 1
+        assert heard[0][1] - started - 0.87 < limit
+
+
+def test_next_request_is_heard_while_the_finished_task_is_still_checked():
+    r = VoiceRouter()
+    assert r.route("open YouTube", busy=True) == ("ignore", "")
+    assert r.route("open YouTube", busy=True, take_next=True) == ("next", "open YouTube")
+    assert r.route("and play some music", busy=True, continues=True, take_next=True)[0] == "next"
+    assert r.route("Hey Skydive, the second one", busy=True, take_next=True) == ("steer", "the second one")
+    for chatter in ("okay", "thank you", "that's all", "Firefox"):
+        assert r.route(chatter, busy=True, take_next=True)[0] in {"ignore", "unsure"}, chatter
+    assert r.route("stop", busy=True, take_next=True)[0] == "stop"
+    # Risky words still take a yes, and "stop" at that question ends the task
+    assert r.route("send hi to Rahul", busy=True, take_next=True)[0] == "ask"
+    assert r.route("yes", busy=True, take_next=True) == ("next", "send hi to Rahul")
+    r.route("send hi to Rahul", busy=True, take_next=True)
+    assert r.route("stop", busy=True, take_next=True)[0] == "stop"
+    # A pause in the middle of the sentence
+    assert r.route("open Firefox and", busy=True, take_next=True)[0] == "armed"
+    assert r.route("go to GitHub", busy=True, take_next=True) == ("next", "open Firefox and go to GitHub")
+
+
+@pytest.mark.parametrize(
+    ("text", "stops"),
+    [
+        ("Not this, not this, stop, stop, stop", True),
+        ("No, not that. Stop!", True),
+        ("wrong, cancel that", True),
+        ("do not stop", False),
+        ("please don't stop it", False),
+        ("never cancel it", False),
+        ("not this one", False),
+    ],
+)
+def test_stop_said_with_a_complaint(text, stops):
+    from skydive.audio.handsfree import is_stop
+
+    assert is_stop(text) is stops
+
+
+def test_own_voice_is_told_apart_from_the_user():
+    from skydive.audio.handsfree import is_own_voice
+
+    assert is_own_voice("Opened Firefox.", "Opened Firefox.")
+    assert is_own_voice("to the To field", "Added Priya to the To field")
+    assert not is_own_voice("open Firefox", "Opened Firefox.")
+    assert not is_own_voice("yes", "Should I do that?")
+    assert not is_own_voice("open Firefox", "")
+
+
+def test_a_question_holds_no_word_that_means_yes():
+    """With the microphone on while Skydive talks, a leftover echo of its own question must not approve anything."""
+    from skydive.gui.app import ASK
+
+    words = ASK.strip("?").split()
+    for i in range(len(words)):
+        for j in range(i + 1, len(words) + 1):
+            assert VoiceRouter().route(" ".join(words[i:j]), confirming=True)[0] != "yes"
+
+
+def test_talking_over_skydive_silences_it_and_keeps_the_whole_sentence(monkeypatch):
+    class Voice:  # a frame is speech if it is loud
+        def __call__(self, frame):
+            return 1.0 if max(frame) > 0 else 0.0
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr("skydive.audio.handsfree._Silero", Voice)
+    n = FRAME_BYTES
+    code = (
+        "import sys,time\n"
+        f"w=sys.stdout.buffer.write\nw(b'\\0'*{n}*10+b'\\x00\\x20'*({n}//2)*40+b'\\0'*{n}*60)\n"
+        "sys.stdout.buffer.flush();time.sleep(20)"
+    )
+    saying, heard, sizes = ["Opened the Downloads folder"], [], []
+
+    def transcribe(pcm, _rate):
+        sizes.append(len(pcm) // n)
+        return "okay keep subject as testing"
+
+    listener = HandsFreeListener(
+        transcribe=transcribe,
+        on_text=lambda text, _ms, _c: heard.append(text),
+        on_speech_start=saying.clear,
+        own_speech=lambda: saying[0] if saying else "",
+        command=[sys.executable, "-c", code],
+    )
+    listener.start()
+    end = time.monotonic() + 10
+    while not heard and time.monotonic() < end:
+        time.sleep(0.02)
+    listener.stop()
+    assert not saying and heard == ["okay keep subject as testing"]
+    assert sizes[-1] >= 50  # the 40 loud frames with what came before: the first words are kept
+
+
+@pytest.mark.parametrize("text", ["zoom in", "open webmail and log in.", "turn the wifi on", "open that", "what is this for"])
+def test_complete_requests_do_not_wait_for_more(text):
+    r = VoiceRouter()
+    r.follow(60)
+    assert r.route(text) == ("command", text)
+
+
+def test_a_request_that_may_go_on_waits_only_briefly():
+    r = VoiceRouter()
+    r.follow(60)
+    assert r.route("open the website Claude just built in")[0] == "armed"
+    assert r.armed_until - time.monotonic() < 1.5
+    r.route("Hey Skydive, open Firefox and")
+    assert r.armed_until - time.monotonic() > 3
+
+
+@pytest.mark.parametrize(
+    ("text", "action"),
+    [
+        ("open the terminal", "next"),
+        ("no, the other one", "steer"),
+        ("actually use Chrome", "steer"),
+        ("I meant the second chat", "steer"),
+        ("notify me when it is done", "next"),
+    ],
+)
+def test_corrections_go_to_the_running_task(text, action):
+    assert VoiceRouter().route(text, busy=True, take_next=True) == (action, text)

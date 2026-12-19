@@ -218,7 +218,7 @@ def test_overlay_is_blank_but_stays_open_during_a_screenshot(app):
     assert ov.isVisible() and drawn != blank and ov.grab().toImage() != blank
 
 
-def test_microphone_is_muted_during_speech_unless_echo_is_cancelled(app, monkeypatch):
+def test_microphone_is_muted_during_speech_unless_it_knows_what_is_played(app, monkeypatch):
     made = {}
 
     class Listener:
@@ -238,9 +238,10 @@ def test_microphone_is_muted_during_speech_unless_echo_is_cancelled(app, monkeyp
     monkeypatch.setattr("skydive.gui.app.StopSpotter", Listener)
     monkeypatch.setattr(type(app.speaker), "speaking", property(lambda _s: True))
     app.config.barge_in = True
+    monkeypatch.setattr("skydive.gui.app.playback_command", lambda: None)
     app._start_listener()
     assert made["is_muted"]()
-    Listener.echo_cancel_sink = "aec"
+    monkeypatch.setattr("skydive.gui.app.playback_command", lambda: ["parecord"])
     app._start_listener()
     assert not made["is_muted"]()
     app.config.barge_in = False  # then only the listener for "stop" hears the user
@@ -701,3 +702,89 @@ def test_agent_desktop_is_ignored_on_old_ubuntu(monkeypatch, os_release, support
     monkeypatch.setattr(ad.shutil, "which", lambda _name: "/usr/bin/agent-desktop")
     assert ad.supports_agent_desktop(os_release) is supported
     assert ad.AgentDesktopBridge().available is supported
+
+
+def test_speech_during_the_final_check_starts_when_the_task_ends(app, monkeypatch):
+    started = []
+    monkeypatch.setattr(app, "_start_voice_task", lambda text, ms: started.append(text))
+    monkeypatch.setattr("skydive.gui.app.screen_locked", lambda: False)
+    app.config.hands_free = True
+    app.listener = object()
+    app._running = app._voice_task = True
+    app._ui_voice_heard("open YouTube", 1.0)
+    assert app._next_voice_task == "open YouTube"  # from the first second on, not only once something has happened
+    app._ui_voice_heard("then play some music", 1.0)
+    assert app.agent.next_waiting and not started
+    app._ui_run_finished(True, "Sent Hi.", "")
+    assert started == ["open YouTube. then play some music"]
+
+    app._running = app._voice_task = True
+    app._ui_voice_heard("open GitHub", 1.0)
+    app.agent.killswitch.trigger("Emergency stop (Esc pressed twice)")
+    app._ui_run_finished(False, "Stopped", "")
+    assert len(started) == 1
+    app.listener = None
+
+
+def test_a_correction_after_the_task_returned_still_runs(app, monkeypatch):
+    sent = []
+    app._running = True
+    app.agent.steer("now open GitHub")
+    monkeypatch.setattr(app, "submit_task", lambda text, mode: sent.append(text) or True)
+    app._ui_run_finished(True, "Done", "")
+    assert sent == ["now open GitHub"] and not app.agent._steer_queue
+
+
+async def test_the_model_is_told_that_the_user_is_waiting():
+    agent = _agent("press a\n", 'done "ok"\n')
+    real = agent._run_single_command
+
+    async def then_speak(*a, **kw):
+        out = await real(*a, **kw)
+        agent.next_waiting = True
+        return out
+
+    agent._run_single_command = then_speak
+    res = await agent.run("sort out the red list", mode=Mode.DRIVE)
+    assert res.ok and agent.has_acted
+    assert "waiting with the next request" not in agent.provider.asked[0]
+    assert "waiting with the next request" in agent.provider.asked[1]
+
+
+def test_a_reply_waits_until_the_user_has_finished(app, monkeypatch):
+    from types import SimpleNamespace
+
+    said, waiting = [], []
+    monkeypatch.setattr(app.speaker, "speak", lambda text, force=False: said.append(text))
+    monkeypatch.setattr("skydive.gui.app.QtCore.QTimer.singleShot", lambda _ms, fn: waiting.append(fn))
+    app.listener = SimpleNamespace(speaking=True, pending=0)
+    app._speak_when_quiet("Added Priya.", still=lambda: not app._running)
+    assert not said and len(waiting) == 1
+    app.listener.speaking = False
+    waiting.pop()()
+    assert said == ["Added Priya."]
+
+    app.listener.speaking = True
+    app._speak_when_quiet("Done.", still=lambda: not app._running)
+    app._running = True  # what the user said has become the next task
+    app.listener.speaking = False
+    waiting.pop()()
+    assert said == ["Added Priya."]
+    app._running = False
+    app.listener = None
+
+
+def test_an_answer_is_spoken_although_the_next_request_waits(app, monkeypatch):
+    said = []
+    monkeypatch.setattr(app, "_start_voice_task", lambda _text, _ms: None)
+    monkeypatch.setattr("skydive.gui.app.screen_locked", lambda: False)
+    monkeypatch.setattr(app.speaker, "speak", lambda text, force=False: said.append(text))
+    app.speaker.enabled = True
+    app._running = app._voice_task = True
+    app._next_voice_task = "open YouTube"
+    app._ui_run_finished(True, "Checked the disk.", "30 gigabytes are free.")
+    assert said and "30 gigabytes" in said[0]
+    app._running = app._voice_task = True
+    app._next_voice_task = "open YouTube"
+    app._ui_run_finished(True, "Opened Firefox.", "")
+    assert len(said) == 1  # only answers, not every "Done"

@@ -4,6 +4,7 @@
 #   tests/wayland/run.sh .venv/bin/python tests/wayland/check.py
 set -euo pipefail
 
+export WL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE="$(mktemp -d "${TMPDIR:-/tmp}/skydive-wl.XXXXXX")"
 PW_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export HOME="$BASE/home" XDG_RUNTIME_DIR="$BASE/rt" SKYDIVE_WL_LOG="$BASE/shell.log"
@@ -32,7 +33,12 @@ dbus-run-session -- bash -c '
     gsettings set org.gnome.shell enabled-extensions "[\"$uuid\"]"
   fi
   gsettings set org.gnome.desktop.interface toolkit-accessibility true
-  gnome-shell --headless --wayland --unsafe-mode --virtual-monitor 1280x720 >"$SKYDIVE_WL_LOG" 2>&1 &
+  if [ -f "${LOOK:-}" ]; then  # "schema key value" per line; set before GNOME starts, which can undo later changes
+    while read -r schema key value; do gsettings set "$schema" "$key" "$value"; done <"$LOOK"
+  fi
+  /usr/bin/python3 "$WL_DIR/systemd_stub.py" 2>/dev/null &
+  sleep 0.5
+  gnome-shell --headless --wayland --unsafe-mode --virtual-monitor "${SCREEN:-1280x720}" >"$SKYDIVE_WL_LOG" 2>&1 &
   shell=$!
   for _ in $(seq 60); do
     sock="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name "wayland-*" ! -name "*.lock" -printf "%f\n" | head -1)"

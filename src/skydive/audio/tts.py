@@ -43,6 +43,7 @@ _CPU_THREADS = 4
 _ENGINE_CACHE: dict[tuple[str, str], tuple[Any, str]] = {}
 _ENGINE_LOCK = threading.Lock()
 _DOWNLOAD_LOCK = threading.Lock()
+_VOICES_LOCK = threading.Lock()  # the voices are read from one open zip file, which two threads cannot share
 _ACTIVE_DEVICE = ""
 _RETRY_CUDA_AT = 0.0
 
@@ -274,10 +275,11 @@ def synthesize_kokoro_pcm(
         total = sum(w for _, w in valid)
         valid = [(n, w / total) for n, w in valid]
 
-    if len(valid) == 1:
-        style = engine.get_voice_style(valid[0][0])
-    else:
-        style = sum(w * engine.get_voice_style(n) for n, w in valid)
+    with _VOICES_LOCK:
+        if len(valid) == 1:
+            style = engine.get_voice_style(valid[0][0])
+        else:
+            style = sum(w * engine.get_voice_style(n) for n, w in valid)
 
     clamped_speed = max(0.5, min(2.0, float(speed or 1.0)))
     lang = _pick_lang(valid, text)
@@ -353,6 +355,12 @@ class LocalSpeaker:
     @property
     def echo_cancelled(self) -> bool:
         return bool(self.sink) and self.backend == "kokoro"
+
+    @property
+    def audible(self) -> bool:
+        """Sound is coming out now (`speaking` also covers the moment before, while it is prepared)."""
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
 
     @property
     def speaking(self) -> bool:

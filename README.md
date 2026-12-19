@@ -1,12 +1,43 @@
-# Skydive Ubuntu
+# Skydive Ubuntu: voice control and AI agent for the Ubuntu Linux desktop
 
 [![CI](https://github.com/NeelParekh17/Skydive_Ubuntu/actions/workflows/ci.yml/badge.svg)](https://github.com/NeelParekh17/Skydive_Ubuntu/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%2B%20(X11%20%26%20Wayland)-E95420.svg)](docs/wayland.md)
 
-**Open-source, model-agnostic voice and screen computer-use agent built natively for Ubuntu Linux (X11 and GNOME Wayland).**
+**Talk to your Ubuntu desktop and it does the work.** Skydive Ubuntu is a free, open-source alternative to OpenAI Skydive for Ubuntu Linux. It works on GNOME Wayland and X11, with any model, including local ones.
+
+**Install on Ubuntu 24.04:** download the `.deb` from the [latest release](https://github.com/NeelParekh17/Skydive_Ubuntu/releases/latest), then run this in that folder ([other ways to install](#quick-start)):
+
+```bash
+sudo apt install ./skydive-ubuntu_*_amd64.deb
+```
+
+### Your password manager stays hidden from the AI
+
+![Left: the desktop with a password manager open. Right: the same moment as the model sees it, with that window painted black](docs/media/privacy-shield.png)
+
+*Left: your screen. Right: what the model is sent. Password managers and password prompts are painted black on your computer before a screenshot goes anywhere, and Skydive will not click or type in them. Passwords inside an ordinary web page are not covered.*
 
 Inspired by [Freefall](https://github.com/walidboulanouar/freefall) (MIT — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and OpenAI Skydive, **Skydive Ubuntu** pairs a native Ubuntu desktop app, GNOME tray, click-through Guide overlay, offline voice (`faster-whisper` + `Parakeet` + `Kokoro-82M` on GPU or CPU), hands-free `"Hey Skydive"` wake-word mode with mid-task steering, AT-SPI2 / `agent-desktop` Background control, opt-in Browser CDP DOM targeting, Privacy Shield, Saved Workflows, background shell & GitHub uploads, coding-agent delegation, and a multimodal MCP server — working with **any model**.
+
+---
+
+## Contents
+
+- [What Makes It Different](#what-makes-it-different)
+- [Quick Start](#quick-start)
+  - [Install](#1-install-x11-or-gnome-wayland-cpu-or-nvidia-gpu)
+  - [Verify & Launch](#2-verify--launch)
+- [Works With Any Model](#works-with-any-model-vendormodel)
+- [Core Capabilities](#core-capabilities)
+  - [Operating Modes](#five-operating-modes)
+  - [Voice, Hands-Free & Barge-In](#offline-voice-hands-free-mode-steering--barge-in)
+  - [Safety & Privacy](#safety-privacy--oversight-enforced-in-python)
+  - [Power-User & Developer Tools](#power-user--developer-productivity)
+- [MCP Server & Claude Code Plugin](#mcp-server--claude-code-plugin)
+- [CLI Quick Reference](#cli-quick-reference)
+- [Documentation](#documentation)
+- [License](#license)
 
 ---
 
@@ -15,11 +46,13 @@ Inspired by [Freefall](https://github.com/walidboulanouar/freefall) (MIT — see
 | Area | What Skydive Ubuntu does |
 |---|---|
 | **Platform** | Built for Ubuntu: X11, and GNOME Wayland through the official `ScreenCast` + `RemoteDesktop` portals and a small bundled GNOME Shell extension. Fractional scaling (1.25×, 1.5×) is handled. |
-| **Voice** | Works offline: "Hey Skydive" (Silero VAD), `faster-whisper` or Parakeet, Kokoro-82M speech, on GPU or CPU, with optional echo cancellation so you can talk over it. |
+| **Voice** | Works offline: "Hey Skydive" (Silero VAD), `faster-whisper` or Parakeet, Kokoro-82M speech, on GPU or CPU, and you can talk over it: it goes quiet and listens. |
 | **Finding controls** | Built-in commands without a model → accessibility tree → optional browser bridge (Chrome DevTools Protocol) → numbered targets → screenshots. |
 | **Safety, enforced in code** | Asks before risky actions, hides password managers from screenshots, compares the screen around the target right before a click, and does not accept "done" until the result of the last actions has been looked at. |
 | **Every day** | Steering during a task, undo, memory, saved workflows, session replay, background shell, GitHub uploads, handing coding jobs to Claude Code, Codex or Antigravity, and an MCP server with 9 tools. |
 | **Models** | Antigravity and ChatGPT through their signed-in command line tools, OpenRouter, Gemini, Claude, OpenAI, DeepSeek, Groq, or local models with Ollama, LM Studio or vLLM. |
+
+Skydive Ubuntu is an independent project. It is not made by, affiliated with or endorsed by OpenAI.
 
 Similar projects: [Freefall](https://github.com/walidboulanouar/freefall) (macOS first), Opendive, OpenSky and DeskDive.
 
@@ -94,8 +127,8 @@ On first run (when `~/.config/skydive/config.toml` does not exist yet), Skydive 
 ### Offline Voice, Hands-Free Mode, Steering & Barge-In
 - **Local STT**: `faster-whisper` (`local:tiny.en`, `local:base`, `local:large-v3-turbo`) and NVIDIA `parakeet:v3` (25 languages), auto-using CUDA when available or int8 CPU otherwise.
 - **Local Neural TTS (`Kokoro-82M ONNX`)**: Runs on NVIDIA CUDA (~320 ms) and falls back automatically to multi-threaded CPU on laptops without a GPU, with warm voice presets and weighted voice blending.
-- **Hands-Free `"Hey Skydive"`**: Local Silero VAD + 60 s follow-up window + spoken `"yes"`/`"no"` confirmation + silent-when-locked protection.
-- **Mid-Task Steering & Optional Barge-In**: Address Skydive while a task is running (`"Hey Skydive, pick the 2026 one"`) or type in the composer to drop the stale plan and pivot immediately. Enable `barge_in = true` to interrupt speech via PipeWire echo cancellation.
+- **Hands-Free `"Hey Skydive"`**: Local Silero VAD + 60 s follow-up window (it opens while the result of a spoken task is still being checked) + spoken `"yes"`/`"no"` confirmation + silent-when-locked protection.
+- **Mid-Task Steering & Barge-In**: Address Skydive while a task is running (`"Hey Skydive, pick the 2026 one"`) or type in the composer to drop the stale plan and pivot immediately. Start talking while Skydive speaks and it goes quiet and listens (it subtracts what the speakers play from the microphone; `barge_in = false` turns this off). With loud speakers it can still cut itself off now and then; a headset avoids that.
 
 ### Safety, Privacy & Oversight (Enforced in Python)
 - **Safer defaults**: `confirmations = true` and `default_mode = "background"` out of the box. Dangerous shell commands (`rm -rf`, `sudo`, `mkfs`, `dd if=`, pipe-to-shell) and coding-agent `delegate` actions **always** require interactive approval, even if confirmations are turned off.

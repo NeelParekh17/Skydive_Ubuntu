@@ -100,7 +100,7 @@ tts_voice = "af_heart"               # Kokoro voice or weighted blend (e.g. "af_
 tts_speed = 1.00
 talk_shortcut = "ctrl+space"
 hands_free = false                   # Always listen locally for "Hey Skydive ..." (requires local STT)
-barge_in = false                     # Any speech interrupts Skydive, not only "stop" (which always works with hands-free voice)
+barge_in = true                      # Skydive goes quiet and listens when you talk; false: only "stop" interrupts it
 follow_up_seconds = 60
 
 # Mode, safety & privacy

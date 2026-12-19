@@ -238,6 +238,8 @@ class BrainAgent:
         self._task_seq = 0
         self.tasks: dict[int, TaskItem] = {}
         self._steer_queue: deque[str] = deque()
+        self.has_acted = False  # the current task has done something, so it may look finished to the user
+        self.next_waiting = False  # the user has already given the request that comes after this task
         self._numbered_elements: ElementTable | None = None
         self._numbered_window = (0, "")  # window id and title the numbers were drawn on
         self._undo_stack: list[tuple[str, str, int]] = []  # what was done, how to take it back, in which window
@@ -263,6 +265,10 @@ class BrainAgent:
         clean = text.strip()
         if clean:
             self._steer_queue.append(clean)
+
+    def take_unread_steering(self) -> str:
+        """What was said too late for the task that has just ended ('' if nothing)."""
+        return " ".join(self._drain_steer())
 
     def _drain_steer(self) -> list[str]:
         notes: list[str] = []
@@ -862,6 +868,7 @@ class BrainAgent:
     ) -> RunResult:
         """Run a user request end-to-end (instant command fast path or streaming multi-turn planner)."""
         cb = callbacks or RunCallbacks()
+        self.has_acted = self.next_waiting = False
         effective_mode = mode or Mode.parse(self.config.default_mode)
         if effective_mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake and await asyncio.to_thread(screen_locked):
             return self._instant_reply(task_text, effective_mode, False, LOCKED)
@@ -1000,6 +1007,7 @@ class BrainAgent:
         steer_notes: list[str] = []
         nudged = False  # asked once to try another way before giving up
         empty_turns = 0  # replies in a row that held no command
+        told_waiting = False  # the model knows that the user is waiting with the next request
         memory_lines = self.memory.context_lines()
         recent_entries = self.memory.recent_entries()
         workflow_lines = self.workflows.context_lines(task_text, recent=recent_entries)
@@ -1031,6 +1039,7 @@ class BrainAgent:
                     executed_all.append(f"{cmd0.raw} -> {msg}")
                     history.append(f"Already done for you: {cmd0.raw} -> {'OK' if ok else 'ERR'}: {msg}")
                     if ok:
+                        self.has_acted = True
                         await asyncio.to_thread(self._wait_for_app, app.name, was_running)
 
             for turn in range(1, turn_limit + 1):
@@ -1040,14 +1049,21 @@ class BrainAgent:
                     for note in steered_before:
                         self._emit_log(cb, f"[steer] {note}")
                         steer_notes.append(note)
-                        history.append(f"User steering update (follow this now): {note}")
+                        history.append(f"The user said while you were working (follow this now): {note}")
                     force_vision = True
+                    t_start = time.monotonic()  # new words, new time: they may be a whole new request
+                if self.next_waiting and not told_waiting:
+                    told_waiting = True
+                    history.append(
+                        "The user is already waiting with the next request. If the screen shows that this task is finished, "
+                        "write only done now. Otherwise finish it first, without extra steps."
+                    )
                 if time.monotonic() - t_start - self.executor.waited_for_mouse_s > self.config.max_seconds:
                     done_summary = "Reached maximum time limit."
                     failed = True
                     break
 
-                self._emit_state(cb, CompanionState.THINKING, f"Turn {turn}: reading desktop…")
+                self._emit_state(cb, CompanionState.THINKING, "Checking the result…" if self.has_acted else f"Turn {turn}: reading desktop…")
                 t_obs0 = time.perf_counter()
                 target_app_filter = self.config.private_app if self.config.private_mode else ""
 
@@ -1217,7 +1233,8 @@ class BrainAgent:
                     language=self.config.stt_language,
                 )
                 effective_task = (
-                    f"{task_text}\n\n[LATEST USER STEERING — follow this immediately, overriding earlier steps]: "
+                    f"{task_text}\n\n[SAID BY THE USER SINCE THEN, latest last. Follow it immediately. If it corrects the task, "
+                    "it overrides earlier steps. If it is a new request, the task above is over: do only the new one]: "
                     + " | ".join(steer_notes)
                     if steer_notes
                     else task_text
@@ -1358,6 +1375,8 @@ class BrainAgent:
                             in_terminal=cur_terminal,
                         )
                         turn_acted = True
+                        if ok and cmd.verb not in {"wait", "note", "say", "inspect"}:
+                            self.has_acted = True
                         if self._last_cmd_needs_vision:
                             turn_needs_vision = True
                         if cmd.verb == "open" and ok and cur_drive:

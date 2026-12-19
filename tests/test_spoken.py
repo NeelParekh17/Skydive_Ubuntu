@@ -212,3 +212,35 @@ def test_voice_falls_back_to_cpu_when_no_gpu(tmp_path, monkeypatch):
     assert tts_mod.kokoro_device() == "cpu"
     assert seen["providers"] == ["CPUExecutionProvider"]
     tts_mod._ENGINE_CACHE.clear()
+
+
+def test_two_replies_never_read_the_voice_file_at_once(monkeypatch):
+    """Both read one open zip file: at the same time they get each other's bytes ("Bad CRC-32")."""
+    import threading
+
+    import numpy as np
+
+    from skydive.audio import tts as tts_mod
+
+    inside, most = [], []
+
+    class Engine:
+        voices = None
+
+        def get_voice_style(self, _name):
+            inside.append(1)
+            most.append(len(inside))
+            time.sleep(0.02)
+            inside.pop()
+            return np.zeros(1)
+
+        def create(self, *_a, **_kw):
+            return np.zeros(10), 24000
+
+    monkeypatch.setattr(tts_mod, "_get_kokoro_engine", lambda *_a, **_kw: Engine())
+    threads = [threading.Thread(target=tts_mod.synthesize_kokoro_pcm, args=("Hi",)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(most) == 4 and max(most) == 1

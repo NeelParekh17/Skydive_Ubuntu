@@ -197,7 +197,7 @@ class Config:
     private_app: str = ""
     privacy_shield: bool = True  # hide password managers and password prompts from screenshots
     shield_apps: str = ""  # more apps or window titles to hide, separated by commas
-    barge_in: bool = False  # keep listening while Skydive talks (removes its own voice with echo cancellation)
+    barge_in: bool = True  # keep listening while Skydive talks (its own voice is subtracted, see audio/echo.py)
     browser_bridge: bool = False  # read pages in the browser started by `skydive browser` (see ubuntu/cdp.py)
     grounder: str = ""  # optional vendor:model that double-checks where a named button is
     record_frames: bool = False  # keep the screenshots of each task on this computer for `skydive replay`
