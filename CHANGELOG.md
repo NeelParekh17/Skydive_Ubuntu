@@ -2,7 +2,25 @@
 
 All notable changes to **Skydive Ubuntu** are documented in this file.
 
-## [Unreleased]
+## [0.2.3] - 2026-12-20
+
+**Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.3_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.3_amd64.deb`. It downloads Python packages, so this takes a few minutes. If you have 0.2.2, click "Update now" in Skydive instead.
+
+### Security
+- **The Antigravity CLI can no longer use its own tools while it plans for Skydive.** If your Antigravity setting was "always proceed", it could run shell commands, write files and call MCP servers without Skydive's confirmation, so text on a web page might have tricked it into that. Versions up to 0.2.2 are affected.
+- The Antigravity CLI kept a copy of each Skydive request, with the screenshot, in `~/.gemini/antigravity-cli/conversations`. Skydive now deletes its own copies after each request. Copies made by older versions are still there.
+
+### Changed
+- **Faster with Gemini through the Antigravity CLI**: the screenshot now goes inside the request. Before, the model had to open it as a file first.
+- **Fewer questions**: in a spoken conversation, Skydive no longer asks "Should I do that?" before sending, replying or uploading. It still asks before deleting, paying, publishing, passwords and turning the computer off.
+- **Longer tasks**: a task may now take 100 steps and 15 minutes by default, instead of 40 steps and 5 minutes.
+- **Downloads are found at once**: the model is told the full path of every file downloaded during the task, also when Firefox saves it in its own snap folder.
+
+### Fixed
+- **Words said over a spoken reply were lost** with headphones or quiet speakers.
+- **A noise could cut off a spoken reply for good**: Skydive now goes on with the rest if nobody said anything.
+- A task that was finished by its very last step was reported as failed.
+- "So stop" was taken for a new request, and dates were read out as if they were file paths.
 
 ## [0.2.2] - 2026-12-19
 

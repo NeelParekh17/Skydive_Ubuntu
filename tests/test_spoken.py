@@ -253,3 +253,12 @@ def test_a_quoted_question_in_a_list_is_not_asked_aloud():
     assert not asks_user(chats)
     assert spoken_result(True, "Showing the chats.", chats, by_voice=True).startswith("Here are your chats")
     assert asks_user("1. Viraj\n2. Utkarsh\nWhich one should I open?")
+
+
+def test_a_date_is_not_a_path():
+    """Was spoken as "2 unread messages, 2026): 8."."""
+    answer = "There is 1 unread chat (2 unread messages, 11/14/2026).\n- 8:29 AM: hello"
+    assert spoken_result(True, answer, answer, by_voice=True) == "There is 1 unread chat (2 unread messages, 11/14/2026)."
+    from skydive.audio.spoken import speakable
+
+    assert speakable("Saved to /home/me/a/report.pdf") == "Saved to report.pdf"

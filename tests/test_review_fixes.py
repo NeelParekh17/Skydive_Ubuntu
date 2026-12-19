@@ -902,3 +902,44 @@ def test_typing_into_nothing_says_how_far_it_got_and_can_be_stopped(monkeypatch)
     ex, typed = _typing(looks_until_text=None)
     ex.should_stop = lambda: bool(typed)
     assert ex._type_and_check("Hello! Testing")[1] == "stopped while typing"
+
+
+async def test_the_last_step_is_still_looked_at():
+    """A thumbnail was saved with step 40 of 40 and reported as not finished."""
+    agent = _agent("press a\n", "press b\n", 'press c\ndone "saved"\n')
+    agent.config.max_turns = 2
+    res = await agent.run("sort out the red list", mode=Mode.DRIVE)
+    assert res.ok and res.summary == "saved" and "No steps are left" in agent.provider.asked[2]
+    assert not any(s.startswith("press c") for s in res.steps_executed)
+    agent = _agent("press a\n", "press b\n", "press c\n", "press d\n")
+    agent.config.max_turns = 2
+    res = await agent.run("sort out the red list", mode=Mode.DRIVE)
+    assert not res.ok and "after 2 steps" in res.summary and len(agent.provider.asked) == 3
+
+
+def test_new_downloads_are_found_wherever_the_browser_puts_them(tmp_path):
+    import os
+    import time
+
+    from skydive.brain.prompt import build_turn_context
+    from skydive.types import Frame
+    from skydive.ubuntu.downloads import new_downloads
+
+    disk, snap = tmp_path / "disk", tmp_path / "home/snap/firefox/common"
+    disk.mkdir()
+    snap.mkdir(parents=True)
+    home = tmp_path / "home"
+    (home / "Downloads").symlink_to(disk)
+    (disk / "old.png").write_text("x")
+    time.sleep(0.05)
+    start = time.time()
+    time.sleep(0.05)
+    (snap / "Thumbnail(2).png").write_text("x")
+    os.utime(snap / "Thumbnail(2).png", (1, 1))  # dated by the server
+    (snap / "half.png.part").write_text("x")
+    (snap / ".hidden").write_text("x")
+    assert new_downloads(start, home=home) == [str(snap / "Thumbnail(2).png")]
+    (disk / "b.pdf").write_text("x")
+    assert str(home / "Downloads/b.pdf") in new_downloads(start, home=home)
+    text = build_turn_context(task="t", turn=2, frame=Frame(jpeg=b"", width=1, height=1), mode=Mode.DRIVE, downloads=["/a/b.png"])
+    assert "Downloaded during this task" in text and "/a/b.png" in text

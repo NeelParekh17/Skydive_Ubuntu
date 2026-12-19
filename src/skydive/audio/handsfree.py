@@ -62,7 +62,7 @@ _NO = {"no", "nope", "no thanks", "dont", "do not", "no dont", "deny", "dont do 
 # "Stop" in the ways people say it: a stopping word, and around it only words that add nothing
 _STOP_WORDS = frozenset("stop stopp cancel abort halt quiet silence enough".split())
 _STOP_EXTRA = frozenset(
-    "please now it that thats this everything all talking speaking reading task the your you are doing what okay ok hey oh no just wait"
+    "please now it that thats this everything all talking speaking reading task the your you are doing what okay ok hey oh no just wait so"
     " right immediately not wrong be shut up skydive skydives sky dive and i said he hes here heres".split()
 )
 _KEEP_GOING = re.compile(r"\b(?:not|never)\s+(?:to\s+|just\s+)?(?:stop|cancel|abort|halt)\b")  # "do not stop"
@@ -76,22 +76,20 @@ _ONE_WORD = set("enter return backspace escape delete undo redo copy paste cut s
 # The wake phrase as the speech model sometimes hears it; only trusted as a whole utterance or in a conversation
 _WAKE_MISHEARD = re.compile(r"^\W*(?:(?:here'?s|hey'?s|he'?s|hear)\s+)?sky[\s-]?dive\b[\s,.!?:-]*", re.I)
 
-# Requests that could do harm if they were really background speech, so they take a "yes" first.
-# The word must be what is asked for: "delete this" and "post it", not "close this post".
-_SENDS = r"(?:send|submit|post|publish|reply|forward|tweet|share|broadcast|message|e-?mail|mail|text|call)"
+# Asked about first when said without the wake phrase, in case it was someone else in the room. Asking is a nuisance, so
+# only what cannot be undone counts: losing data, paying, publishing, turning the computer off. Not messages: people
+# dictate those one after the other. The word must be what is asked for: "delete this", not "close the delete window".
 _HARMS = (
-    r"(?:delete|remove|erase|trash|purge|wipe|destroy|drop(?![\s-]?down)|uninstall|format|revoke|reset|"
-    r"pay|purchase|buy|checkout|order|subscribe|donate|transfer|wire|"
-    r"upload|push|commit|merge|install|shut\s?down|reboot|restart|power\s+off|empty|clear|(?:sign|log)\s+out)"
+    r"(?:delete|remove|erase|trash|purge|wipe|destroy|uninstall|format|revoke|reset|"
+    r"pay|purchase|buy|checkout|order|donate|wire|publish|tweet|shut\s?down|reboot|restart|power\s+off)"
 )
 _THING = r"(?:it|this|that|these|those|them|the|my|all|every\w*)"
 _RISKY = re.compile(
-    rf"(?:^\W*|[,;.:]\s*|\b(?:and|then|please|now|also|just|to|you)\s+)(?:{_SENDS}|{_HARMS})\b"
-    rf"|\b(?:send|{_HARMS})\s+{_THING}\b"
+    rf"(?:^\W*|[,;.:]\s*|\b(?:and|then|please|now|also|just|to|you)\s+)(?:{_HARMS}\b|(?:post|transfer|empty)\s+{_THING}\b)"
+    rf"|\b{_HARMS}\s+{_THING}\b"
     rf"|\b(?:click|press|tap|hit|select|choose)\b.{{0,40}}?\b{_HARMS}\b"
-    r"|\bcreate\s+(?:(?:new|pull|your|an?|the)\s+)*(?:repository|repo|account|organi[sz]ation|issue|request|release|event)\b"
     r"|\b(?:password|passcode|otp|cvv|credit\s+card)\b"
-    r"|\b(?:enviar|eliminar|borrar|pagar|comprar|envoyer|supprimer|payer|acheter|senden|l[oö]schen|bezahlen|kaufen)\b",
+    r"|\b(?:eliminar|borrar|pagar|comprar|supprimer|payer|acheter|l[oö]schen|bezahlen|kaufen)\b",
     re.I,
 )
 _UNFINISHED = re.compile(r"(?:,|\b(?:and|then|to|in|on|the|a|an|with|for|from|of|into|called|named|that|or|my))[\s.…]*$", re.I)
@@ -658,6 +656,7 @@ class HandsFreeListener:
         is_complete: Callable[[str], bool] = lambda _text: False,
         on_level: Callable[[float], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
+        on_nothing: Callable[[], None] = lambda: None,
         own_speech: Callable[[], str] = lambda: "",
         own_audible: Callable[[], bool] = lambda: False,
         playback: list[str] | None = None,
@@ -676,6 +675,7 @@ class HandsFreeListener:
         self._early = (0, "", 0.0)  # (pause, text, ms it took) of the last look during a pause
         self._on_level = on_level
         self._on_speech_start = on_speech_start
+        self._on_nothing = on_nothing  # what seemed to be speech held no words, or only Skydive's own
         self._own_speech = own_speech  # what Skydive is saying right now, or ""
         self._own_audible = own_audible  # and whether that can be heard already
         self._playback = playback  # command that records the speakers: makes it possible to listen while Skydive talks
@@ -865,6 +865,8 @@ class HandsFreeListener:
                     self._early = (pause, text, ms)
                 elif text and not self._stop.is_set() and not is_own_voice(text, over):
                     self._on_text(text, ms, continued, loudness)
+                elif not self._stop.is_set():
+                    self._on_nothing()
             except Exception as exc:
                 if final:
                     self._on_error(f"Voice error: {exc}")

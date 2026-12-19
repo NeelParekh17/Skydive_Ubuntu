@@ -165,8 +165,8 @@ class Config:
     confirmations: bool = True  # ask before sending, deleting, paying, closing, ...; MCP and websocket clients are always checked
     max_width: int = 1280
     jpeg_quality: int = 75
-    max_turns: int = 40
-    max_seconds: float = 300.0
+    max_turns: int = 100
+    max_seconds: float = 900.0
     max_tokens: int = 700
     coordinate_space: str = "auto"  # auto | pixels | norm1000
     talk_shortcut: str = "ctrl+space"

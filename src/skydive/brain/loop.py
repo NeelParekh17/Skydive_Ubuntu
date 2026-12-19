@@ -28,6 +28,7 @@ from ..ubuntu.apps import list_override_popups, list_running_windows, resolve_de
 from ..ubuntu.atspi import AtspiBridge
 from ..ubuntu.capture import ScreenCapturer
 from ..ubuntu.cdp import CdpBridge
+from ..ubuntu.downloads import new_downloads
 from ..ubuntu.env import screen_locked
 from ..ubuntu.executor import UbuntuExecutor
 from ..ubuntu.github import UploadError, plan_upload
@@ -1025,6 +1026,7 @@ class BrainAgent:
         recent_entries = self.memory.recent_entries()
         workflow_lines = self.workflows.context_lines(task_text, recent=recent_entries)
         turn_limit = max(self.config.max_turns, 40) if workflow_lines else self.config.max_turns
+        started_at = time.time()
         force_vision = False
         prev_tree_sig: tuple | None = None
         prev_before_thumb = None
@@ -1055,9 +1057,16 @@ class BrainAgent:
                         self.has_acted = True
                         await asyncio.to_thread(self._wait_for_app, app.name, was_running)
 
-            for turn in range(1, turn_limit + 1):
+            for turn in range(1, turn_limit + 2):
                 if self.killswitch.stopped:
                     break
+                last_look = turn > turn_limit  # the last step may have finished the task: look, but do nothing more
+                if last_look:
+                    history.append(
+                        'No steps are left, and no further action will run. If the screen shows that the task is finished, write '
+                        'done "summary" now. Otherwise write done "FAILED: what is still missing".'
+                    )
+                    force_vision = True
                 if steered_before := self._drain_steer():
                     for note in steered_before:
                         self._emit_log(cb, f"[steer] {note}")
@@ -1268,6 +1277,7 @@ class BrainAgent:
                     screen_read=screen_read,
                     window_title=short_title(front_title),
                     windows=list_for_model(all_titles=not self.config.private_mode) if acts_live else None,
+                    downloads=new_downloads(started_at) if acts_live and not self.config.private_mode else None,
                 )
 
                 messages = [Message("system", sys_prompt), Message("user", user_ctx)]
@@ -1300,6 +1310,7 @@ class BrainAgent:
                     verbs: list[str] = turn_verbs,
                     cur_before=before,
                     cur_drive: bool = drive_live,
+                    cur_last: bool = last_look,
                     cur_terminal: bool = drive_live and screen_read and is_terminal(active_app),
                 ) -> None:
                     nonlocal nudged, failed, done_summary, turn_done, turn_saw_inspect, turn_acted, turn_needs_vision, turn_repeated, extra_inspect_frame
@@ -1312,6 +1323,9 @@ class BrainAgent:
                             continue
                         if self._steer_queue:
                             # User steered mid-turn: drop remaining stale-plan commands and re-plan immediately
+                            turn_acted = True
+                            continue
+                        if cur_last and cmd.verb not in {"done", "answer"}:
                             turn_acted = True
                             continue
                         if cmd.verb == "note":
@@ -1340,7 +1354,7 @@ class BrainAgent:
                                     continue
                             done_summary = claim
                             gave_up = done_summary.upper().startswith("FAILED") and not declined
-                            if gave_up and cur_turn > 1 and not nudged and effective_mode != Mode.GUIDE and "captcha" not in claim.lower():
+                            if gave_up and cur_turn > 1 and not nudged and not cur_last and effective_mode != Mode.GUIDE and "captcha" not in claim.lower():
                                 # Models drop a task at the first obstacle although another way is open
                                 nudged = True
                                 history.append(

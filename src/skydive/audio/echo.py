@@ -8,12 +8,16 @@ background so that the user's voice cannot spoil the one in use).
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 
 BLOCK = 512  # samples per frame, 32 ms at 16 kHz: the frames of handsfree.py
 PARTS = 10  # 320 ms: delay between the two recordings, sound card and room
 STEP = 0.5
 QUIET = 1e-4  # RMS below which nothing is being played (-80 dB)
+LOUD = 0.02  # RMS of clear speech from the speakers
+WEAK_ECHO = 0.15  # the microphone hears less than this part of it: headphones, or speakers turned down
 
 
 class EchoCanceller:
@@ -26,6 +30,8 @@ class EchoCanceller:
         self._err_used = self._err_learning = self._mic = 0.0
         self._leak = 1.0  # what is left of the echo, as a part of the echo (RMS)
         self._trained = 0  # frames for which the filter has clearly worked
+        self._played: deque[float] = deque([0.0] * PARTS, maxlen=PARTS)  # RMS of the last played blocks
+        self._heard: deque[float] = deque(maxlen=200)  # RMS of the microphone as a part of that
         self.playing = False  # the speakers were on within the last PARTS blocks
         self.user = False  # this frame holds more than Skydive's own voice
 
@@ -34,9 +40,23 @@ class EchoCanceller:
         """It has learned the room; until then the microphone cannot be trusted while Skydive speaks."""
         return self._trained >= 10
 
+    def _user_over_weak_echo(self, mic_rms: float) -> bool | None:
+        """With hardly any echo the filter has nothing to learn from, and nothing is needed: the user is simply much
+        louder than the rest. None: the echo is strong, or not known yet."""
+        loudest = max(self._played)
+        if loudest > LOUD:
+            self._heard.append(mic_rms / loudest)
+        if len(self._heard) < 15:
+            return None
+        usual = float(np.quantile(self._heard, 0.4))
+        if usual > WEAK_ECHO:
+            return None
+        return mic_rms > max(3 * usual * max(loudest, LOUD), 0.006)
+
     def process(self, mic: bytes, played: bytes) -> bytes:
         d = np.frombuffer(mic, dtype="<i2") / 32768.0
         ref = np.frombuffer(played, dtype="<i2") / 32768.0
+        self._played.append(float(ref @ ref / BLOCK) ** 0.5)
         spec = np.fft.rfft(np.concatenate([self._old, ref]))
         self._old = ref
         self._x = np.roll(self._x, 1, axis=0)
@@ -78,4 +98,6 @@ class EchoCanceller:
                 self._leak += 0.05 * (min(left, 1.0) - self._leak)
         else:
             self.user = False
+        if (over := self._user_over_weak_echo((e_mic / BLOCK) ** 0.5)) is not None:
+            self.user = over
         return (np.clip(err, -1, 1) * 32767).astype("<i2").tobytes()

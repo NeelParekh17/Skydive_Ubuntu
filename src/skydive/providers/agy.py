@@ -1,13 +1,15 @@
-"""Official Google Antigravity CLI (`agy`) streaming provider.
+"""Gemini through the user's own installed, signed-in Antigravity CLI (`agy:<model>`).
 
-Invokes the user's own installed, signed-in `agy` binary via documented CLI flags
-(`--input-format`/`--output-format stream-json`, `--disable-slash-commands`, `--model`, `--effort`, `-p`).
+Runs the unmodified `agy` binary as an Agent Client Protocol server (`agy acp`), which takes screenshots inside the
+request. (`agy -p` takes only text, so the model first had to open each screenshot with a tool: 3 to 4 s more per turn.)
 Never reads, extracts, or touches any OAuth tokens or credential files.
 
-For vision turns (screenshots), writes the JPEG to an isolated private temp folder
-(`~/.cache/skydive/agy_frames`, mode 0700), instructs `agy` to read it read-only via
-`view_file` without running commands or editing files, and deletes the file immediately
-when the turn completes.
+`agy` is a coding agent, and with the user's "always proceed" setting it would run its own tools without asking,
+past Skydive's SafetyGate. Text on the screen must never get that far, so there are three locks:
+its agent profile has no tools, a hook denies every tool call (also of MCP servers, and also if `agy` ever ignores
+the profile), and `agy` is stopped as soon as it announces a tool call.
+
+`agy` saves every conversation, screenshots included, so Skydive deletes its own ones after each request.
 """
 
 from __future__ import annotations
@@ -15,8 +17,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, AsyncIterator, Sequence
@@ -39,14 +43,66 @@ MODEL_ALIASES: dict[str, tuple[str, str]] = {
 }
 
 
-def _frames_cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "skydive" / "agy_frames"
-    base.mkdir(parents=True, exist_ok=True)
+AGENT = "skydive-planner"
+_AGENT_FILE = f"""---
+name: {AGENT}
+description: Plans desktop steps as plain text for Skydive Ubuntu.
+tools: []
+mainAgent: true
+subagent: false
+---
+
+You are the planning model inside Skydive Ubuntu, a program that operates the user's Ubuntu desktop.
+You have no tools; never call one. Follow the [SYSTEM] part of the message and reply with plain text only. When it
+asks for command lines, writing them is how you act: Skydive reads your reply, checks each line for safety, carries
+it out and shows you the result next turn. So never say that you cannot run commands.
+"""
+_DENY = json.dumps({"decision": "deny", "reason": "No tools here. Reply with plain text."})
+_HOOKS_FILE = json.dumps(
+    {
+        "skydive-no-tools": {
+            "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"echo '{_DENY}'"}]}]
+        }
+    },
+    indent=2,
+)
+START_TIMEOUT_S = 45.0
+
+
+def _workspace() -> Path:
+    """The folder `agy` works in, holding the two files that take its tools away. Raises if they cannot be written."""
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "skydive" / "agy_planner"
     try:
-        os.chmod(base, 0o700)
-    except OSError:
-        pass
+        for name, text in {f"agents/{AGENT}.md": _AGENT_FILE, "hooks.json": _HOOKS_FILE}.items():
+            path = base / ".agents" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.is_file() or path.read_text(encoding="utf-8") != text:
+                tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(path)  # another `agy` may be reading it
+        base.chmod(0o700)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ProviderError(
+            f"Antigravity CLI was not started, because its tools could not be turned off: {exc}"
+        ) from exc
     return base
+
+
+def _forget(sid: str) -> None:
+    """Delete what `agy` saved of one of Skydive's own conversations (it holds the screenshots)."""
+    try:
+        if str(uuid.UUID(sid)) != sid:
+            return
+    except ValueError:
+        return
+    home = Path.home() / ".gemini" / "antigravity-cli"
+    files = [home / "conversations" / f"{sid}.db{end}" for end in ("", "-wal", "-shm")]
+    for path in [*files, home / "annotations" / f"{sid}.pbtxt"]:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    shutil.rmtree(home / "brain" / sid, ignore_errors=True)
 
 
 def _resolve_agy_model(spec_model: str) -> tuple[str, str]:
@@ -54,37 +110,27 @@ def _resolve_agy_model(spec_model: str) -> tuple[str, str]:
     low = raw.lower()
     if low in MODEL_ALIASES:
         return MODEL_ALIASES[low]
+    if m := re.fullmatch(r"(.+)-(low|medium|high|xhigh)", low):  # the names `agy models` lists
+        return m[1], m[2]
     return raw, "low"
 
 
-def _build_prompt(messages: list[Message], image_paths: list[Path]) -> str:
-    parts: list[str] = [
-        "IMPORTANT EXECUTION CONSTRAINT: You are acting as the vision/planning model inside Skydive Ubuntu. "
-        "Do NOT invoke any shell, file-edit, or external tools directly (EXCEPT `view_file` if screenshot "
-        "image file path(s) are listed below). Reply ONLY with plain text following the [SYSTEM] instructions "
-        'below — outputting Skydive DSL command lines (such as `run "..."`, `click ...`, `type ...`, '
-        '`press ...`, `done "..."`) as plain text IS allowed and expected, because Skydive\'s host runtime '
-        "and SafetyGate validate and execute them safely."
+def build_content(messages: list[Message], images: Sequence[Frame]) -> list[dict[str, Any]]:
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": "\n\n".join(f"[{m.role.upper()}]\n{m.content}" for m in messages)}
     ]
-    if image_paths:
-        paths_str = "\n".join(f"- {p}" for p in image_paths)
-        parts.append(
-            "Screenshot image file(s) for this turn (call `view_file` on each path first to inspect the screen):\n"
-            f"{paths_str}"
-        )
-    for m in messages:
-        role_tag = m.role.upper()
-        parts.append(f"[{role_tag}]\n{m.content}")
-    return "\n\n".join(parts)
+    content += [{"type": "image", "mimeType": f.mime, "data": f.b64()} for f in images]
+    return content
 
 
 @dataclass
 class _Session:
-    """One `agy` process waiting for a single prompt on stdin."""
+    """One CLI process waiting for a single prompt on stdin."""
 
     proc: asyncio.subprocess.Process
     stderr: IO[bytes]
     loop: asyncio.AbstractEventLoop
+    sid: str = ""  # the conversation `agy` opened for it
 
     def usable(self) -> bool:
         return self.proc.returncode is None and self.loop is asyncio.get_running_loop()
@@ -101,6 +147,12 @@ class _Session:
     def error_text(self) -> str:
         self.stderr.seek(0)
         return self.stderr.read().decode("utf-8", errors="replace").strip()
+
+    async def end(self) -> None:
+        self.kill()
+        await self.proc.wait()  # immediate after SIGKILL; avoids leaking the transport
+        if self.sid:
+            _forget(self.sid)
 
 
 class AgyProvider:
@@ -128,25 +180,96 @@ class AgyProvider:
         )
         if not agy_bin:
             raise ProviderError("Antigravity CLI (`agy`) was not found on PATH or ~/.local/bin/agy.")
-        frame_dir = str(_frames_cache_dir())
-        model_arg, effort = _resolve_agy_model(self.model)
-        cmd = [agy_bin, "--disable-slash-commands", "--input-format", "stream-json"]
-        cmd += ["--output-format", "stream-json", "--sandbox", "--add-dir", frame_dir]
-        if model_arg:
-            cmd += ["--model", model_arg]
-        if effort:
-            cmd += ["--effort", effort]
-        cmd += ["-p", ""]  # the prompt arrives on stdin
+        cwd = str(_workspace())
         stderr = tempfile.TemporaryFile()
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            agy_bin,
+            "acp",
+            "--sandbox",
+            "--agent",
+            AGENT,
             stdin=asyncio.subprocess.PIPE,  # agy exits on EOF, so it cannot outlive Skydive
             stdout=asyncio.subprocess.PIPE,
             stderr=stderr,
-            cwd=frame_dir,
+            cwd=cwd,
             limit=8 * 1024 * 1024,
         )
-        return _Session(proc, stderr, asyncio.get_running_loop())
+        session = _Session(proc, stderr, asyncio.get_running_loop())
+        try:
+            await asyncio.wait_for(self._open(session, cwd), START_TIMEOUT_S)
+        except BaseException as exc:
+            await session.end()
+            if isinstance(exc, asyncio.TimeoutError):
+                raise ProviderError("Antigravity CLI did not start in time.") from exc
+            raise
+        return session
+
+    async def _open(self, session: _Session, cwd: str) -> None:
+        """Open an empty conversation with the right model, so that only the prompt is left to send."""
+        await self._call(session, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        session.sid = str(
+            (await self._call(session, "session/new", {"cwd": cwd, "mcpServers": []})).get("sessionId") or ""
+        )
+        if not session.sid:
+            raise ProviderError("Antigravity CLI opened no session.")
+        model, effort = _resolve_agy_model(self.model)
+        for option, value in (("model", model), ("thought_level", effort)):
+            if value:
+                params = {"sessionId": session.sid, "configId": option, "value": value}
+                await self._call(session, "session/set_config_option", params)
+
+    async def _call(self, session: _Session, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        async for kind, data in self._request(session, method, params):
+            if kind == "result":
+                result = data
+        return result
+
+    async def _request(
+        self, session: _Session, method: str, params: dict[str, Any]
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Send one JSON-RPC request. Yields ("update", ...) while it runs and ("result", ...) at its end."""
+        proc = session.proc
+        assert proc.stdin is not None and proc.stdout is not None
+        rid = uuid.uuid4().hex
+        try:
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode() + b"\n"
+            )
+            await proc.stdin.drain()
+        except ConnectionError:
+            pass  # it has ended; the reason is reported below
+        while raw_line := await proc.stdout.readline():
+            try:
+                msg = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "method" in msg:
+                if "id" in msg:  # `agy` asks for a permission or a file: that is a tool at work
+                    raise ProviderError("Antigravity CLI tried to use a tool of its own, so it was stopped.")
+                yield "update", (msg.get("params") or {}).get("update") or {}
+            elif msg.get("id") == rid:
+                if err := msg.get("error"):
+                    raise self._rpc_error(err if isinstance(err, dict) else {"message": str(err)})
+                yield "result", msg.get("result") or {}
+                return
+        rc = await proc.wait()
+        why = session.error_text()[-220:] or "no output"
+        hint = " `agy update` installs a version that Skydive can use." if method == "initialize" else ""
+        raise ProviderError(f"Antigravity CLI exited {rc} early: {why}{hint}")
+
+    def _rpc_error(self, err: dict[str, Any]) -> ProviderError:
+        text = str(err.get("message") or "unknown error")
+        data = err.get("data")
+        if data:
+            text += f" ({data if isinstance(data, str) else json.dumps(data)})"
+        if re.search(r"authenticat|not (?:logged|signed) in", text, re.I):
+            return ProviderError(
+                f"Antigravity CLI is not signed in. Run `agy` in a terminal, then try again. ({text[:160]})"
+            )
+        return ProviderError(f"Antigravity CLI error: {text[:220]}")
 
     async def prewarm(self) -> None:
         """Keep one idle `agy` process ready from now on (for long-lived apps)."""
@@ -161,13 +284,15 @@ class AgyProvider:
         """Drop the idle process. Call on the event loop that owns it."""
         self._keep_warm = False
         spare, self._spare = self._spare, None
-        if spare is not None and spare.done():
-            if not spare.cancelled() and spare.exception() is None:
-                spare.result().kill()  # immediately: the loop may be about to stop
-        elif spare is not None:
-            spare.add_done_callback(
-                lambda t: None if t.cancelled() or t.exception() is not None else t.result().kill()
-            )
+        if spare is not None:
+            # Already done: this runs at once, because the loop may be about to stop
+            self._drop(spare) if spare.done() else spare.add_done_callback(self._drop)
+
+    @staticmethod
+    def _drop(spare: asyncio.Task[_Session]) -> None:
+        if not spare.cancelled() and spare.exception() is None:
+            spare.result().kill()
+            _forget(spare.result().sid)
 
     async def _take(self) -> tuple[_Session, bool]:
         """Return (session, was_prewarmed), and start warming the next one."""
@@ -178,7 +303,7 @@ class AgyProvider:
                 session = await spare
                 if session.usable():
                     return session, True
-                session.kill()
+                await session.end()
             except (OSError, ProviderError):
                 pass
         return await self._spawn(), False
@@ -191,26 +316,8 @@ class AgyProvider:
         max_tokens: int = 700,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
-        temp_paths: list[Path] = []
-        frame_dir = _frames_cache_dir()
-        try:
-            for idx, frame in enumerate(images):
-                fd, tmp_name = tempfile.mkstemp(prefix=f"frame-{idx}-", suffix=".jpg", dir=str(frame_dir))
-                temp_paths.append(Path(tmp_name))
-                try:
-                    os.write(fd, frame.jpeg)
-                finally:
-                    os.close(fd)
-                os.chmod(tmp_name, 0o600)
-
-            async for delta in self._answer(_build_prompt(messages, temp_paths)):
-                yield delta
-        finally:
-            for p in temp_paths:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        async for delta in self._answer(build_content(messages, images)):
+            yield delta
 
     async def _answer(self, prompt: Any) -> AsyncIterator[str]:
         """Ask a warm process if there is one, else a new one, and always end it afterwards."""
@@ -229,60 +336,32 @@ class AgyProvider:
                         raise
                     raise ProviderError(f"{self.cli_name} failed: {exc}") from exc
             finally:
-                session.kill()
-                await session.proc.wait()  # immediate after SIGKILL; avoids leaking the transport
+                await session.end()
             session, may_retry = await self._spawn(), False
         self.timing.mark_done()
 
-    async def _ask(self, session: _Session, prompt_text: str) -> AsyncIterator[str]:
-        """Send one prompt and yield text until its `result` event (without waiting for process exit)."""
-        proc = session.proc
-        assert proc.stdin is not None and proc.stdout is not None
-        event = {"event": "user", "message": {"role": "user", "content": prompt_text}}
-        proc.stdin.write(json.dumps(event).encode() + b"\n")
-        await proc.stdin.drain()
+    async def _ask(self, session: _Session, content: list[dict[str, Any]]) -> AsyncIterator[str]:
+        """Send one prompt and yield the reply (without waiting for process exit)."""
         self.timing.mark_headers()
-
-        emitted_any = False
-        while raw_line := await proc.stdout.readline():
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-            ev_type = ev.get("event")
-            if ev_type == "step_update":
-                su = ev.get("step_update") or {}
-                if su.get("step_type") == "agent_response":
-                    delta = su.get("text_delta")
-                    if isinstance(delta, str) and delta:
-                        emitted_any = True
-                        self.timing.mark_token()
-                        yield delta
-                    self._record_usage(su.get("usage"))
-            elif ev_type == "result":
-                res = ev.get("result") or {}
-                status = str(res.get("status") or "")
-                if status and status.upper() != "SUCCESS":
-                    err_msg = str(res.get("error") or res.get("response") or status)
-                    raise ProviderError(f"Antigravity CLI error: {err_msg[:220]}")
-                self._record_usage(res.get("usage"))
-                final_response = res.get("response")
-                if not emitted_any and isinstance(final_response, str) and final_response:
-                    self.timing.mark_token()
-                    yield final_response
+        async for kind, data in self._request(
+            session, "session/prompt", {"sessionId": session.sid, "prompt": content}
+        ):
+            if kind == "result":
+                usage = data.get("usage") or {}
+                self.timing.input_tokens = usage.get("inputTokens")
+                self.timing.output_tokens = usage.get("outputTokens")
+                self.timing.truncated = data.get("stopReason") == "max_tokens"
+                if data.get("stopReason") in ("refusal", "cancelled"):
+                    raise ProviderError(f"Antigravity CLI gave no answer ({data['stopReason']}).")
                 return
-
-        rc = await proc.wait()
-        raise ProviderError(f"Antigravity CLI exited {rc} early: {session.error_text()[-220:] or 'no output'}")
-
-    def _record_usage(self, usage: object) -> None:
-        if isinstance(usage, dict):
-            self.timing.input_tokens = usage.get("input_tokens")
-            self.timing.output_tokens = usage.get("output_tokens")
+            update = data.get("sessionUpdate")
+            if update in ("tool_call", "tool_call_update"):
+                raise ProviderError("Antigravity CLI tried to use a tool of its own, so it was stopped.")
+            if update == "agent_message_chunk":
+                text = (data.get("content") or {}).get("text")
+                if isinstance(text, str) and text:
+                    self.timing.mark_token()
+                    yield text
 
 
 def create(model: str, config) -> AgyProvider:

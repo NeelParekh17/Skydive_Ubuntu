@@ -20,6 +20,8 @@ _PATH = re.compile(r"(?<![\w/])(?:~|\.{1,2}|[\w.-]*[\d_-][\w.-]*)?(?:/[\w.-]+)+/
 def _short_path(m: re.Match[str]) -> str:
     whole = m.group(0)
     name = whole.rstrip("/.").rsplit("/", 1)[-1]
+    if re.fullmatch(r"\d+(?:/\d+)+[/.]?", whole):
+        return whole  # a date or a fraction
     return name + ("." if whole.endswith(".") else "")
 
 

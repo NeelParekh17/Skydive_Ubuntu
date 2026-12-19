@@ -72,3 +72,17 @@ def test_speech_over_skydive_needs_more_proof_than_usual():
     for _ in range(6):
         seg.feed(loud, over_speech=True)
     assert seg.active
+
+
+def test_the_user_is_heard_over_a_reply_with_hardly_any_echo():
+    """Headphones, or speakers turned down: the filter never learned the room, so whatever was said over Skydive was lost."""
+    played = _talk(8, 1)
+    room = np.random.default_rng(4).standard_normal(len(played)) * 0.004
+    user = np.zeros_like(played)
+    user[5 * 16000 : 7 * 16000] = _talk(2, 2)
+    frame = 16000 / BLOCK
+    for gain in (0.0, 0.03, 0.06):
+        _, alone = _run(_room(played, gain) + room, played)
+        assert np.mean(alone) < 0.05
+        _, heard = _run(_room(played, gain) + room + user, played)
+        assert np.mean(heard[int(5.1 * frame) : int(6.9 * frame)]) > 0.6

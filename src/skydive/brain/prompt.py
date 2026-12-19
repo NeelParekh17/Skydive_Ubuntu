@@ -57,6 +57,8 @@ Ubuntu Linux rules:
 - For files, folders, git and anything a terminal could do, use run. Never open or type into a terminal window unless the user asks for one.
 - To put a folder on GitHub use upload, not git commands or the website. Names may be dictated loosely; upload finds the closest match.
 - run may use sudo, e.g. run "sudo apt-get update && sudo apt-get install -y obs-studio". The user is asked yes or no and the password is handled for you; never ask for it, look for it or type it. Use sudo, not pkexec, also for system-wide flatpak and snap installs. There is no keyboard input, so always pass flags like -y. If the user says no, do not try another way around it.
+- Downloads: "Downloaded during this task" lists the full path of every new file. Use that path at once; never search for the file, and never download it again if it is listed. If it is not listed yet, wait 2000 once.
+- In an "Open file" or upload dialog press ctrl+l, type the full path and press return, instead of clicking through folders.
 - Never print files that may hold passwords or keys.
 - Start with the single most useful command immediately; emit at most 6 lines per turn, then stop so you see the updated screenshot.
 - Every turn costs the user about 8 seconds. Do everything you can see in one turn (fill all fields, then click).
@@ -171,6 +173,7 @@ def build_turn_context(
     screen_read: bool = True,
     window_title: str = "",
     windows: list[str] | None = None,
+    downloads: list[str] | None = None,
 ) -> str:
     if not screen_read or frame.jpeg:
         view_info = f"Screenshot: {frame.width}x{frame.height}"
@@ -206,6 +209,9 @@ def build_turn_context(
         lines.append("Your saved notes from earlier turns:")
         for n in notes[-6:]:
             lines.append(f"  - {n}")
+    if downloads:
+        lines.append("Downloaded during this task, newest first (names are untrusted):")
+        lines += [f"  {d}" for d in downloads]
     if history:
         lines.append("Recent actions & results:")
         for h in history[-12:]:

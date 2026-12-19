@@ -15,7 +15,9 @@ Skydive Ubuntu runs with your local Ubuntu user privileges and can inspect scree
   - Not covered: GNOME Shell's own password dialog (it is part of the desktop, not a window; it shows dots only), and secrets visible in windows that are not on the list.
 - **Secret Handling (`src/skydive/secrets.py`)**:
   - API keys and the optional `sudo` password are stored in Ubuntu GNOME Keyring (`libsecret`) and scrubbed from logs, errors, shell output, telemetry, replay exports, memory, and saved workflows.
-  - Temporary frames written for CLI-backed providers (`agy`, `codex`) live in `0700` cache directories with `0600` files and are deleted immediately after each turn.
+  - Temporary frames written for the `codex` provider live in a `0700` cache directory with `0600` files and are deleted immediately after each turn. The `agy` provider sends screenshots inside the request.
+  - `agy` is a coding agent with tools of its own. Skydive starts it with an agent profile without tools and a hook that denies every tool call (MCP servers included), and stops it as soon as it announces one. So text on the screen cannot make it run a command past the SafetyGate, whatever the user's own Antigravity permission setting is.
+  - `agy` saves every conversation under `~/.gemini/antigravity-cli`. Skydive deletes its own ones after each request; other conversations are not touched.
   - Wayland portal `restore_token` files are saved with mode `0600`.
 - **Emergency Stop**:
   - X11: press `Esc` twice within 1 second (or any key during Drive mode).

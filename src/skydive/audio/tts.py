@@ -306,6 +306,9 @@ def preload_tts(config: Config | None = None) -> None:
     threading.Thread(target=_warm, name="skydive-tts-warmup", daemon=True).start()
 
 
+RESUME_BACK_S = 0.6  # a line that goes on repeats its last word or two
+
+
 class LocalSpeaker:
     """Non-blocking Ubuntu speech synthesizer with instant stop on Esc or Push-to-Talk."""
 
@@ -333,6 +336,8 @@ class LocalSpeaker:
         self._used_spd_say = False
         self._gen = 0
         self._give_up_at = 0.0
+        self._playing: tuple[bytes, int, float] | None = None  # sound, its rate, when it began
+        self._cut: tuple[bytes, int] | None = None  # the rest of a line that `interrupt` cut off
         self._lock = threading.Lock()
 
     def configure(
@@ -417,45 +422,49 @@ class LocalSpeaker:
                 self._report(str(exc)[:200] or type(exc).__name__)
                 return
             self._last_error = ""
-
-            cmd = _find_audio_player(rate, self.sink)
-            if not cmd or not pcm:
-                with self._lock:
-                    if self._gen == gen:
-                        self._synthesizing = False
-                return
-
-            duration_s = len(pcm) / max(1, rate * 2)
-            with self._lock:
-                if self._gen != gen:
-                    return
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except Exception:
-                    self._synthesizing = False
-                    return
-                self._proc = proc
-                self._used_spd_say = False
-                self._synthesizing = False
-                self._give_up_at = time.monotonic() + 5.0 + duration_s
-
-            try:
-                assert proc.stdin is not None
-                for off in range(0, len(pcm), 32768):
-                    with self._lock:
-                        if self._gen != gen:
-                            break
-                    proc.stdin.write(pcm[off : off + 32768])
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
+            self._play(pcm, rate, gen)
 
         threading.Thread(target=_worker, name="skydive-kokoro-tts", daemon=True).start()
+
+    def _play(self, pcm: bytes, rate: int, gen: int) -> None:
+        cmd = _find_audio_player(rate, self.sink)
+        if not cmd or not pcm:
+            with self._lock:
+                if self._gen == gen:
+                    self._synthesizing = False
+            return
+
+        duration_s = len(pcm) / max(1, rate * 2)
+        with self._lock:
+            if self._gen != gen:
+                return
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                self._synthesizing = False
+                return
+            self._proc = proc
+            self._playing = (pcm, rate, time.monotonic())
+            self._cut = None
+            self._used_spd_say = False
+            self._synthesizing = False
+            self._give_up_at = time.monotonic() + 5.0 + duration_s
+
+        try:
+            assert proc.stdin is not None
+            for off in range(0, len(pcm), 32768):
+                with self._lock:
+                    if self._gen != gen:
+                        break
+                proc.stdin.write(pcm[off : off + 32768])
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
 
     def _speak_system(self, clean: str) -> None:
         cmd: list[str] | None = None
@@ -478,9 +487,35 @@ class LocalSpeaker:
             except Exception:
                 self._proc = None
 
+    def interrupt(self) -> None:
+        """Someone seems to talk: be quiet, but remember the rest for `resume`."""
+        with self._lock:
+            playing = self._playing if self._proc is not None and self._proc.poll() is None else None
+        self.stop()
+        if playing is None:
+            return
+        pcm, rate, began = playing
+        said = int(max(0.0, time.monotonic() - began - RESUME_BACK_S) * rate) * 2
+        if said < len(pcm):
+            with self._lock:
+                self._cut = (pcm[said:], rate)
+
+    def resume(self) -> None:
+        """It was only a noise: say the rest of the line, unless something else was said or stopped meanwhile."""
+        with self._lock:
+            cut, self._cut = self._cut, None
+            if cut is None:
+                return
+            self._gen += 1
+            gen = self._gen
+            self._synthesizing = True
+            self._give_up_at = time.monotonic() + 5.0
+        threading.Thread(target=self._play, args=(*cut, gen), name="skydive-tts-resume", daemon=True).start()
+
     def stop(self) -> None:
         with self._lock:
             self._gen += 1
+            self._playing = self._cut = None
             self._synthesizing = False
             proc = self._proc
             self._proc = None

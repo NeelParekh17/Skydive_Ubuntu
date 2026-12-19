@@ -65,7 +65,7 @@ def test_follow_ups_need_no_phrase_unless_risky():
     assert r.route("open YouTube", busy=True)[0] == "ignore"
     for small_talk in ("Thank you.", "Okay.", "yeah okay", "Yes."):
         assert r.route(small_talk)[0] == "ignore"
-    for risky in ("delete this repository", "send it to Rahul", "upload my folder to GitHub", "message Rahul hello"):
+    for risky in ("delete this repository", "pay the bill", "post it", "shut down the computer"):
         assert r.route(risky)[0] == "ask"
         assert r.route("no")[0] == "no" and r.following
     assert r.route("open YouTube") == ("command", "open YouTube")
@@ -86,6 +86,14 @@ def test_follow_ups_need_no_phrase_unless_risky():
         "open the drop down",
         "type Hi, I like you, you look really beautiful.",
         "open the share menu",
+        # Asked about far too often before: a conversation is mostly made of these
+        "reply hi",
+        "Send it",
+        "send hi to Rahul and then open YouTube",
+        "type hello and send it",
+        "upload my folder to GitHub",
+        "Ok now open Antigravity and send the prompt that how this project is better",
+        "create a new repository",
     ],
 )
 def test_ordinary_follow_ups_are_never_questioned(text):
@@ -96,8 +104,8 @@ def test_ordinary_follow_ups_are_never_questioned(text):
 
 @pytest.mark.parametrize(
     "text",
-    ["post it", "type hello and send it", "click on delete", "click the Buy now button", "go there delete that file",
-     "create a new repository", "please restart", "type my password"],
+    ["post it", "click on delete", "click the Buy now button", "go there delete that file", "please restart",
+     "type my password"],
 )  # fmt: skip
 def test_risky_follow_up_takes_one_yes(text):
     r = VoiceRouter()
@@ -280,9 +288,9 @@ def test_next_request_is_heard_while_the_finished_task_is_still_checked():
         assert r.route(chatter, busy=True, take_next=True)[0] in {"ignore", "unsure"}, chatter
     assert r.route("stop", busy=True, take_next=True)[0] == "stop"
     # Risky words still take a yes, and "stop" at that question ends the task
-    assert r.route("send hi to Rahul", busy=True, take_next=True)[0] == "ask"
-    assert r.route("yes", busy=True, take_next=True) == ("next", "send hi to Rahul")
-    r.route("send hi to Rahul", busy=True, take_next=True)
+    assert r.route("delete the file", busy=True, take_next=True)[0] == "ask"
+    assert r.route("yes", busy=True, take_next=True) == ("next", "delete the file")
+    r.route("delete the file", busy=True, take_next=True)
     assert r.route("stop", busy=True, take_next=True)[0] == "stop"
     # A pause in the middle of the sentence
     assert r.route("open Firefox and", busy=True, take_next=True)[0] == "armed"
@@ -329,7 +337,7 @@ def test_a_question_holds_no_word_that_means_yes():
 
 def test_an_answer_counts_with_the_end_of_the_question_before_it():
     """Heard in real use: "that. Yes." was taken for a new request, and the task stopped before was done again."""
-    request = "Send Hi to Sahil Shahane"
+    request = "Delete the folder Reports"
     for heard, expected in [
         ("that. Yes.", ("command", request)),
         ("Should I do that? Yes.", ("command", request)),
@@ -453,7 +461,7 @@ def test_a_question_survives_noise_until_it_is_answered():
     """Noise between "Should I do that?" and "Yes" used to throw the request away, so the yes did something else."""
     router = VoiceRouter()
     router.follow(60)
-    request = "send a prompt to Antigravity"
+    request = "delete the second mail"
     assert router.route(request) == ("ask", request)
     assert router.route("Hmm.")[0] == "ignore"
     assert router.route("Dis...")[0] == "unsure"
@@ -551,3 +559,59 @@ def test_segmenter_measures_how_loud_an_utterance_was():
     seg = Segmenter(lambda f: 0.9 if any(f) else 0.0)
     levels = [seg.loudness for f in _frames([(1, 6000), (3, 0), (1, 600), (3, 0)]) if seg.feed(f)]
     assert len(levels) == 2 and levels[1] == pytest.approx(levels[0] / 10, rel=0.1) and levels[1] > 0
+
+
+def test_a_noise_does_not_swallow_the_rest_of_a_reply(monkeypatch):
+    """From a recording: the answer about the disk space stopped after a third, and nobody had said anything."""
+    import time
+
+    from skydive.audio import tts
+
+    played = []
+    monkeypatch.setattr(tts, "_find_audio_player", lambda *_: ["sh", "-c", "cat >/dev/null; sleep 30"])
+    speaker = tts.LocalSpeaker(enabled=True)
+    real = speaker._play
+
+    def play(pcm, rate, gen):
+        played.append(len(pcm))
+        real(pcm, rate, gen)
+
+    speaker._play = play
+    speaker._gen = 1
+    speaker._play(b"\1\0" * 24000 * 10, 24000, 1)
+    speaker._playing = (*speaker._playing[:2], time.monotonic() - 4.0)  # four of ten seconds are said
+    speaker.interrupt()
+    assert not speaker.speaking
+    speaker.resume()
+    assert speaker.speaking
+    time.sleep(0.3)
+    assert len(played) == 2 and 6.4 < played[1] / 48000 < 6.7
+    speaker.interrupt()
+    speaker.stop()  # really stopped meanwhile
+    speaker.resume()
+    assert not speaker.speaking and len(played) == 2
+
+
+@pytest.mark.parametrize("text, nothing", [("", 1), ("home", 1), ("open YouTube", 0)])
+def test_the_listener_tells_when_it_was_only_a_noise(text, nothing):
+    import threading
+
+    from skydive.audio.handsfree import HandsFreeListener
+
+    heard, noises = [], []
+    lst = HandsFreeListener(
+        transcribe=lambda *_: text, on_text=lambda t, *_: heard.append(t), on_nothing=lambda: noises.append(1), command=["true"]
+    )
+    lst._queue.put((1, b"", True, False, "Disk space: home is full", 0.1))
+    worker = threading.Thread(target=lst._work, daemon=True)
+    worker.start()
+    worker.join(0.3)
+    lst._stop.set()
+    assert len(noises) == nothing and len(heard) == 1 - nothing
+
+
+def test_so_stop_means_stop():
+    from skydive.audio.handsfree import is_stop
+
+    assert is_stop("So stop.") and is_stop("So, stop it now")
+    assert not is_stop("so stop the recording")

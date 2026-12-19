@@ -596,7 +596,8 @@ class SkydiveDesktopApp:
             ) and not self.voice.armed,
             is_complete=self.voice.complete,
             on_level=lambda lvl: self.voice.listening and self.bridge.voice_level.emit(lvl),
-            on_speech_start=(self.speaker.stop if barge_in else None),  # the user talks: be quiet and listen
+            on_speech_start=(self.speaker.interrupt if barge_in else None),  # the user talks: be quiet and listen
+            on_nothing=self.speaker.resume,  # it was only a noise
             own_speech=lambda: self.speaker.text if self.speaker.speaking else "",
             own_audible=lambda: self.speaker.audible,
             playback=playback,
@@ -686,6 +687,7 @@ class SkydiveDesktopApp:
         )
         self._note_voice(action, text, stt_ms)
         if action in {"ignore", "quiet"}:
+            self.speaker.resume()
             return  # not for Skydive: dropped, never logged
         if not self._one_shot and screen_locked():
             self.voice.disarm()

@@ -120,8 +120,8 @@ app_notes_enabled = true
 # Vision & server
 max_width = 1280
 jpeg_quality = 75
-max_turns = 40
-max_seconds = 300.0
+max_turns = 100
+max_seconds = 900.0
 max_tokens = 700
 coordinate_space = "auto"            # auto | pixels | norm1000
 brain_host = "127.0.0.1"
