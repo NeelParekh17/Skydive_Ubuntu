@@ -16,16 +16,16 @@ import os
 import shutil
 import subprocess
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from .. import coding
 from ..commands import GUIDE_VERBS, NOTCH_UNIT, Command
 from ..instant import is_browser
 from ..safety.shield import PrivacyShield
 from ..safety.user_mouse import UserMouse
-from ..types import ElementTable, ExecResult, Frame, Mode, OverlayShape
+from ..types import ElementTable, ExecResult, Frame, Mode, OverlayShape, UIElement
 from . import shell_ext
-from .agent_desktop import AgentDesktopBridge
+from .agent_desktop import TOGGLE_ROLES, AgentDesktopBridge
 from .apps import (
     RunningWindow,
     focus_window_x11,
@@ -45,8 +45,11 @@ from .portal import PortalInput, PortalUnavailable
 from .shell import ASKPASS_TITLE, is_terminal, needs_admin, run_shell
 from .windows import close_window, describe_window, find_one, is_app
 
+TYPED_LOOKS_S = (0.1,) * 10 + (0.5, 0.7, 0.9)  # pauses between looks for typed text, see _type_and_check
 # Real mouse or keyboard input in Drive mode: waits while the user is using the mouse
 INPUT_VERBS = frozenset({"move", "click", "double", "drag", "scroll", "type", "press", "hold"})
+# Actions that can make an app open another window
+_OPENING_VERBS = (INPUT_VERBS - {"move", "scroll"}) | {"el_press", "el_type", "el_double", "el_select"}
 LOOK_AGAIN = "the user clicked or scrolled meanwhile, so the screen may have changed: look at it again, then continue"
 
 BUTTON_MAP = {"left": 1, "middle": 2, "right": 3}
@@ -203,6 +206,9 @@ class UbuntuExecutor:
         self.should_stop: Callable[[], bool] = lambda: False
         # Window the model looked at; the first input of a turn must land there (see pin_window)
         self._pinned_xid = 0
+        self._seen_xids: set[int] | None = None  # windows from before the last actions, see raise_opened_window
+        self._acted_on: RunningWindow | None = None
+        self._refused_at: tuple[int, int] | None = None  # a click that was held back, see _target_changed
         self.last_scroll: tuple[float, int, int] | None = None
 
     def _mark_synthetic(self, *, pointer: bool = False) -> None:
@@ -308,8 +314,75 @@ class UbuntuExecutor:
         sw, sh = self.screen_size()
         return 0 <= cx < sw and 0 <= cy < sh
 
+    @staticmethod
+    def _is_switch(el: UIElement) -> bool:
+        """A button that stays pressed, a checkbox or a radio button. In the Qt 6.4 of Ubuntu 24.04 (OBS) all that
+        accessibility can do with one is "toggle": it looks pressed, but the app is never told that it was clicked."""
+        return el.role.replace(" ", "").lower() in TOGGLE_ROLES and not el.ref_id.startswith("cdp:")
+
+    def _needs_real_click(self, el: UIElement, mode: Mode) -> bool:
+        return (
+            mode == Mode.DRIVE
+            and not self.fake
+            and self._is_switch(el)
+            and min(el.width, el.height) >= 10  # web pages hide the real checkbox behind a picture of one
+            and self._has_valid_bounds(el)
+            and self._xtest is not None
+            and self._xtest.available
+        )
+
+    def _target_changed(self, frame: Frame, sx: int, sy: int, img: Any, area: tuple[int, int, int, int]) -> bool:
+        """Is something else at this place now than in the picture the model saw?"""
+        assert self.capturer is not None
+        # A moving picture (a video) never looks the same twice: the stricter comparison refuses only once
+        again = self._refused_at is not None and max(abs(sx - self._refused_at[0]), abs(sy - self._refused_at[1])) <= 40
+        changed = self.capturer.patch_changed(frame, sx, sy, img, area, shape=not again)
+        self._refused_at = (sx, sy) if changed else None
+        return changed
+
     def pin_window(self, xid: int) -> None:
         self._pinned_xid = xid
+
+    def forget_windows(self) -> None:
+        """A new request: windows that opened before it are none of its business."""
+        self._seen_xids, self._acted_on = None, None
+
+    def _note_windows(self, verb: str) -> None:
+        """Before an action: remember the open windows, so that one opened by it can be recognised."""
+        if not self._pinned_xid:
+            self.raise_opened_window()  # from the previous action; this one is meant for it
+        wins = [w for w in list_running_windows() if not is_skydive_window(w)]
+        if self._seen_xids is None or verb == "open":
+            self._seen_xids = {w.xid for w in wins}
+        self._acted_on = None
+        if verb != "open":
+            self._acted_on = next((w for w in wins if w.xid == self._pinned_xid), wins[0] if wins else None)
+
+    def raise_opened_window(self, *, settle_s: float = 0.0, timeout_s: float = 3.0) -> bool:
+        """Raise a window that the last actions opened. GNOME leaves it behind the others, with only an
+        "is ready" popup, e.g. Chrome's window after a click on a profile.
+
+        Waits only if the window that was acted on has closed and its app shows no other one, because then
+        the next one is probably on its way.
+        """
+        if settle_s:
+            time.sleep(settle_s)
+        if self._seen_xids is None:
+            return False
+        acted, self._acted_on = self._acted_on, None  # wait for a successor only once
+        deadline = time.monotonic() + timeout_s
+        while True:
+            wins = [w for w in list_running_windows() if not is_skydive_window(w)]
+            new = [w for w in wins if w.xid not in self._seen_xids]
+            if new:
+                self._seen_xids |= {w.xid for w in new}
+                return not any(w.active for w in new) and focus_window_x11(new[0].xid)
+            closed = acted is not None and all(w.xid != acted.xid for w in wins)
+            if not closed or any(w.active and w.pid == acted.pid for w in wins):
+                return False
+            if time.monotonic() >= deadline or self.should_stop():
+                return False
+            time.sleep(0.1)
 
     def focus_work_window(self) -> bool:
         """Make sure real input reaches the app the model looked at, never Skydive's own window."""
@@ -357,6 +430,7 @@ class UbuntuExecutor:
 
     async def _close(self, win: RunningWindow) -> tuple[bool, str]:
         ok, msg = await asyncio.to_thread(close_window, win)
+        self._acted_on = None  # closed on purpose, so no other window is expected
         if ok and win.active:
             # Whatever is in front now was not chosen by anyone: refuse input until it has been looked at
             self._pinned_xid = win.xid
@@ -427,14 +501,18 @@ class UbuntuExecutor:
         ok, msg = self._type_text_drive(probe)
         if not ok:
             return ok, msg
-        for _ in range(10):
-            time.sleep(0.1)
+        # A busy app may draw the keys more than a second late, so after the quick looks there are a few slow ones
+        for pause in TYPED_LOOKS_S:
+            if self.should_stop():
+                return False, "stopped while typing"
+            time.sleep(pause)
             if self.capturer.text_appeared(idle_a, idle_b, self.capturer.grab()):
                 ok, msg = self._type_text_drive(text[len(probe) :])
                 return ok, f"typed {len(text)} chars" if ok else msg
         return False, (
-            "typed text did not appear: no text field has focus, the click probably missed it. "
-            "Click exactly on the field's placeholder or existing text, then type again"
+            f'typed text did not appear, so typing stopped after "{probe}". Probably no text field has focus: '
+            "click exactly on the field's placeholder or existing text, then type again. "
+            "If it is in the field after all, do not go on with it like that: select it and type the whole text again"
         )
 
     def _type_text_drive(self, text: str, *, delay_ms: int = 12) -> tuple[bool, str]:
@@ -510,6 +588,8 @@ class UbuntuExecutor:
         frame: Frame,
         elements: ElementTable | None = None,
     ) -> ExecResult:
+        if mode == Mode.DRIVE and not self.fake and has_desktop() and cmd.verb in _OPENING_VERBS | {"open"}:
+            await asyncio.to_thread(self._note_windows, cmd.verb)
         try:
             return await self._execute(cmd, mode=mode, frame=frame, elements=elements)
         except PortalUnavailable as exc:  # the user clicked "stop sharing", or said no
@@ -795,6 +875,8 @@ class UbuntuExecutor:
 
             if v == "el_double":
                 err = "double-click requires Drive mode pointer coordinates"
+            elif v == "el_press" and self._needs_real_click(el, mode):
+                err = "switching it through accessibility may not start its action"  # so the mouse does it, below
             elif el.ref_id.startswith("cdp:") and self.cdp is not None:
                 ok, err, stale = await self.cdp.perform(
                     el,
@@ -847,10 +929,12 @@ class UbuntuExecutor:
 
             if ok:
                 popup_opened = live_x11 and bool(set(list_override_popups()) - before_popups)
+                unsure = v == "el_press" and not self.fake and self._is_switch(el)
                 return ExecResult(
                     True,
-                    summary=f"{backend_lbl} {act_map.get(v, v)} #{el.id} ({el.describe()})",
-                    needs_vision=popup_opened and not opened_menu,
+                    summary=f"{backend_lbl} {act_map.get(v, v)} #{el.id} ({el.describe()})"
+                    + (" (switched; some apps only change its look, so check that it took effect)" if unsure else ""),
+                    needs_vision=(popup_opened and not opened_menu) or unsure,
                     events=[f"{backend_lbl} {act_map.get(v, v)} #{el.id}"],
                     duration_ms=(time.perf_counter() - t0) * 1000,
                 )
@@ -1043,7 +1127,7 @@ class UbuntuExecutor:
                 try:
                     with self.capturer.clean():
                         cur_img, cx, cy, cw, ch = self.capturer._capture_raw()
-                    if self.capturer.patch_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
+                    if self._target_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
                         return ExecResult(
                             False,
                             error="target area changed on screen before click; look again",
@@ -1075,7 +1159,7 @@ class UbuntuExecutor:
                 try:
                     with self.capturer.clean():
                         cur_img, cx, cy, cw, ch = self.capturer._capture_raw()
-                    if self.capturer.patch_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
+                    if self._target_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
                         return ExecResult(
                             False,
                             error="target area changed on screen before double-click; look again",

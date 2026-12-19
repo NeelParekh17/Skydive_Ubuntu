@@ -285,7 +285,8 @@ def window_origin_wayland(pid: int, title: str = "", size: tuple[int, int] = (0,
     """Where on the screen the app counts its positions from.
 
     GTK 3 counts from the invisible shadow around the window. GTK 4 counts from the window that the user sees,
-    and then its own idea of the window's size is the visible one.
+    and then its own idea of the window's size is the visible one. Qt counts from below its own title bar: its window is
+    a little narrower than the visible one (the same border left, right and below) and lower by the title bar.
     """
     mine = [w for w in (shell_ext.list_windows() if shell_ext.available() else []) if w["pid"] == pid]
     if not mine:
@@ -293,8 +294,13 @@ def window_origin_wayland(pid: int, title: str = "", size: tuple[int, int] = (0,
     # Window titles often add the app's name to what the app itself calls the window
     mine.sort(key=lambda w: (not (title and w["title"].startswith(title)), not w["active"]))
     win = mine[0]
-    if size[0] and abs(win["width"] - size[0]) <= 2 and abs(win["height"] - size[1]) <= 2:
-        return win["x"], win["y"]
+    if size[0]:
+        wider, taller = win["width"] - size[0], win["height"] - size[1]
+        if abs(wider) <= 2 and abs(taller) <= 2:
+            return win["x"], win["y"]
+        if 0 <= wider <= 24 and 8 <= taller <= 90:
+            border = wider // 2
+            return win["x"] + border, win["y"] + taller - border
     return win["buffer_x"], win["buffer_y"]
 
 

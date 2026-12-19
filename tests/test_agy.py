@@ -7,8 +7,10 @@ import sys
 
 import pytest
 
+from skydive.audio.spoken import spoken_result
+
 from skydive.providers.agy import AgyProvider
-from skydive.providers.base import ProviderError
+from skydive.providers.base import ProviderError, error_message, is_usage_limit
 from skydive.types import Message
 
 STUB = """#!{python}
@@ -17,9 +19,13 @@ line = sys.stdin.readline()
 if not line:
     sys.exit(0)
 text = json.loads(line)["message"]["content"]
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "asked"), "a") as f:
+    f.write("x")
 def emit(**ev):
     print(json.dumps(ev), flush=True)
-if "FAIL" in text:
+if "LIMIT" in text:
+    emit(event="result", result=dict(status="ERROR", response="", error="Your AI credits balance is too low to continue."))
+elif "FAIL" in text:
     emit(event="result", result=dict(status="ERROR", error="boom"))
 else:
     emit(event="step_update", step_update=dict(step_type="agent_response", text_delta="pid %d" % os.getpid()))
@@ -75,3 +81,32 @@ def test_errors_surface_without_prewarming(stub_agy):
     with pytest.raises(ProviderError, match="boom"):
         asyncio.run(_ask(p, "FAIL"))
     assert p._spare is None
+
+
+@pytest.mark.parametrize("text, asked", [("LIMIT", 1), ("FAIL", 2)])
+def test_errors_surface_with_a_prewarmed_process(stub_agy, tmp_path, text, asked):
+    """Each retry used to take a new prewarmed process, so a used-up limit was retried forever and never shown."""
+
+    async def go():
+        p = AgyProvider()
+        await p.prewarm()
+        try:
+            with pytest.raises(ProviderError) as err:
+                await asyncio.wait_for(_ask(p, text), 10)
+        finally:
+            p.close()
+            await asyncio.sleep(0.1)
+        return err.value
+
+    exc = asyncio.run(go())
+    assert len((tmp_path / "asked").read_text()) == asked
+    assert is_usage_limit(exc) is (text == "LIMIT")
+
+
+def test_usage_limit_is_said_in_plain_words():
+    exc = ProviderError("Antigravity CLI error: Your AI credits balance is too low to continue.")
+    msg = error_message(exc, "gemini-helium")
+    assert msg.startswith("Usage limit reached for gemini-helium.") and "credits balance" in msg
+    assert spoken_result(False, msg) == "Failed: Usage limit reached for gemini helium."
+    assert is_usage_limit(ProviderError("HTTP 429 from host", status=429))
+    assert not is_usage_limit(ProviderError("Disk quota exceeded"))

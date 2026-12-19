@@ -4,6 +4,41 @@ All notable changes to **Skydive Ubuntu** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-19
+
+**Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.2_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.2_amd64.deb`. It downloads Python packages, so this takes a few minutes.
+
+### Added
+- **Updates in one click**: Skydive looks for a new version once a day and shows "Version … is available". "Update now" downloads it, compares it with its checksum, asks for your password, installs it and starts again. Also as `skydive update` and in the tray menu. The check sends nothing about you and can be turned off in Settings.
+- Updating the `.deb` keeps voice on the graphics card; `sudo skydive setup gpu` is no longer needed after it.
+
+### Fixed
+- **A used-up Gemini limit looked like a freeze**: with the Antigravity CLI, Skydive retried without end and showed "reading desktop…". It now stops at once and says "Usage limit reached", on screen and aloud. Other errors are retried once.
+- **"Stop" during a long task was not heard**: after about a minute of silence the voice detector no longer noticed a short word, so neither "stop" nor a quick correction reached the running task. It now stays alert however long the silence is.
+- **A window opened by a click stayed hidden**: after choosing a Chrome profile, for example, GNOME left the new window behind the others and only said it "is ready". Skydive now brings it to the front, and waits for it if the clicked window closes first.
+- **Background noise turned into requests** ("go to the next video", "see you in the next one") and even started tasks. Whisper no longer guesses when it is unsure; what it is not sure of is dropped.
+- **Someone else talking in the room could start a task**: after a spoken request, follow-ups need no "Hey Skydive", and a faint voice in the background counted as one. Skydive now knows how loud you are and ignores much quieter speech, also as a "yes". "Stop" and "Hey Skydive" count at any volume.
+- **Half a text was left in a field** when the app was busy and showed the first letters more than a second late: Skydive took the typing for failed. It now waits longer, and otherwise says how far it got.
+- Noise between "Should I do that?" and your "yes" threw the request away.
+- A quick "yes" to "Should I do that?" could be heard as "that. Yes." and became a request of its own, so that the model went back to the task you had just stopped instead of doing the new one.
+- After "stop", the conversation stays open: what you say next is a request again, without "Hey Skydive".
+- **Buttons that stay pressed, such as "Stop Recording" in OBS**, only changed their look and the app did nothing, while Skydive reported success. They now get a real click in Drive mode.
+- On Wayland, positions in Qt apps (OBS, VLC) were one title bar too high.
+- In dark themes, a click could land on something else when a notification closed at that moment.
+- Saying a request again while it is running no longer queues it a second time.
+- "Open the chat of Anna" was first looked up as an app, which cost a few seconds.
+- A list that ended in a question mark made Skydive read out its last line instead of the first.
+- Skydive no longer says "Done" while you pause in the middle of a sentence, or takes the echo of it for you.
+- **API keys got lost**: a key typed in Settings was dropped unless its own small Save button was pressed, and a key saved as `claude` or `google` was never found. `skydive key set` now refuses misspelled names.
+- **The first-run setup** could show one model and use another, and went on without a needed API key.
+- **Replies of newer Claude and GPT models could be cut off**, because their thinking used up the reply limit. They now think briefly and have room to answer.
+- The preset for the Anthropic API had a wrong model name.
+- "Test" in the model browser said "Connected" when the model sent nothing back.
+- The privacy notice now also names a command line model used for the optional safety checks.
+
+### Changed
+- The model list is shorter. Every other model still works: type it or pick it under "Browse…".
+
 ## [0.2.1] - 2026-12-19
 
 **Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.1_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.1_amd64.deb`. It downloads the Python packages it needs, so it takes a few minutes and needs internet.

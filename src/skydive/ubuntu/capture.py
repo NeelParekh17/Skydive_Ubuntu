@@ -43,6 +43,17 @@ def _thumbnail_gray(img: Image.Image) -> Image.Image:
     return img.convert("L").resize((64, 36), Image.Resampling.BILINEAR)
 
 
+def _shape_differs(a: Image.Image, b: Image.Image) -> bool:
+    """True if two small grey pictures show different things. Highlighting (brighter, darker, inverted) does not count."""
+    pa, pb = a.tobytes(), b.tobytes()
+    ma, mb = sum(pa) / len(pa), sum(pb) / len(pb)
+    da, db = [v - ma for v in pa], [v - mb for v in pb]
+    sa, sb = (sum(v * v for v in da) / len(da)) ** 0.5, (sum(v * v for v in db) / len(db)) ** 0.5
+    if min(sa, sb) < 4:  # one of them is empty
+        return max(sa, sb) > 16
+    return abs(sum(x * y for x, y in zip(da, db)) / len(da) / (sa * sb)) < 0.5
+
+
 def _diff_ratio(prev_thumb: Image.Image | None, cur_thumb: Image.Image) -> float:
     if prev_thumb is None:
         return 1.0
@@ -348,6 +359,7 @@ class ScreenCapturer:
         *,
         radius: int = 36,
         threshold: float = 0.22,
+        shape: bool = True,
     ) -> bool:
         """True when the local patch around screen point `(sx, sy)` changed visibly since `frame`.
 
@@ -384,7 +396,14 @@ class ScreenCapturer:
         if not raw:
             return False
         changed = sum(1 for b in raw if b > 24)
-        return (changed / len(raw)) > threshold
+        if (changed / len(raw)) > threshold:
+            return True
+        if not shape:
+            return False
+        # In a dark theme another button in the same place is hardly brighter or darker, but it has another shape
+        mid, r = 24, max(6, round(24 * 16 / radius))
+        box = (mid - r, mid - r, mid + r, mid + r)
+        return _shape_differs(old_patch.crop(box), new_patch.crop(box))
 
     @staticmethod
     def preview_crop(

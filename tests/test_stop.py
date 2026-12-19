@@ -154,3 +154,34 @@ def test_typed_or_dictated_stop_is_never_a_correction(app):
     app.agent.killswitch.reset()
     app._ui_transcript_ready("stop", 1.0)
     assert app.agent.killswitch.stopped and not app.agent._steer_queue
+
+
+def test_a_stop_heard_by_both_listeners_keeps_the_conversation_open(app, monkeypatch):
+    """The second one used to end the conversation, so "stop it ... show the recent chats" lost its second half."""
+    app.config.hands_free, app.listener = True, object()
+    done = []
+    monkeypatch.setattr(app, "_start_voice_task", lambda text, _ms: done.append(text))
+    app._running = app._voice_task = True
+    app._ui_stop_spotted()
+    assert app.agent.killswitch.stopped and app._voice_task
+    app._ui_run_finished(False, "Stopped by user", "")
+    assert app.voice.following
+    app._ui_voice_heard("Okay, stop it.", 1.0)  # the normal listener, after the pause
+    assert app.voice.following
+    app._ui_voice_heard("Show the recent chats.", 1.0)
+    assert done == ["Show the recent chats."]
+
+    app.voice.follow(60)
+    app._stop_spotted_at = float("-inf")
+    app._ui_voice_heard("Stop.", 1.0)  # with nothing running this ends the conversation
+    assert not app.voice.following
+    app.listener = None
+
+
+def test_a_request_right_after_stop_waits_for_the_task_to_end(app, monkeypatch):
+    app.config.hands_free, app.listener = True, object()
+    app._running = app._voice_task = True
+    app._ui_stop_spotted()
+    app._ui_voice_heard("Show the recent chats.", 1.0)
+    assert app._next_voice_task == "Show the recent chats."
+    app.listener = None

@@ -30,6 +30,7 @@ FRAME_S = 0.032
 START_FRAMES = 3  # ~100 ms of speech opens an utterance
 START_OVER_SPEECH = (6, 12)  # while Skydive talks: 6 of the last 12 frames, so that a click does not cut it off
 PRE_ROLL_OVER_SPEECH = 26  # ~830 ms: it takes longer to be sure then, and the first word still counts
+OWN_TAIL_S = 1.0  # the echo of Skydive's last word arrives after it has finished
 MIC_DELAY_FRAMES = 2  # the microphone waits this long, so that what was played is always known before its echo
 PRE_ROLL_FRAMES = 14  # keep ~450 ms before that, so the first word is not clipped
 END_SILENCE_S = 0.9  # a pause this long ends a request
@@ -37,11 +38,15 @@ END_SILENCE_SHORT_S = 0.45  # for "stop" / "yes" / "no"
 MAX_UTTERANCE_S = 25.0
 QUIETER_THAN_SPEAKER = 0.1  # 20 dB below the speaker: background voices do not keep a request open
 BACKGROUND_LEVEL = 0.4  # sound that stays 8 dB below the speaker is other people talking, or a TV
+QUIETER_THAN_USER = 0.3  # 10 dB below the user's own voice: someone else in the room, or a TV
 LEVEL_FRAMES = 8  # ~250 ms, so that the short gaps between words do not count
 EARLY_LOOK_S = 0.3  # transcribe during the pause already: the text is then ready when the request ends
 CONTINUES_S = 2.0  # speech this soon after a request still belongs to it
 ARMED_S = 10.0
 UNFINISHED_S = 4.0
+# Spoken before a risky step. It must not hold a word that means yes: the microphone is on and may catch an echo of it.
+ASK = "Should I do that?"
+ASK_S = 15.0  # a yes or no to "Should I do that?" counts this long
 MAYBE_UNFINISHED_S = 1.2  # "open it in …" may go on, but may also be all
 
 LOCAL_STT = {"parakeet", "local", "faster-whisper", "whisper", "whisper-local", "fake"}
@@ -52,7 +57,7 @@ _WAKE = re.compile(
 )
 _STOP = {"stop", "stop it", "stop now", "stop that", "stop stop", "cancel", "cancel that", "cancel it", "abort", "never mind", "nevermind"}  # fmt: skip
 _STOP_MISHEARD = {"stab", "stub", "stopped", "stop it stop", "stopp"}  # one short word is easy to mishear
-_YES = {"yes", "yeah", "yep", "yes please", "yes go ahead", "go ahead", "allow", "allow it", "allow now", "yes allow", "yes allow it", "yes do it", "do it", "confirm", "approve", "approved"}  # fmt: skip
+_YES = {"yes", "yeah", "yep", "yes please", "yes go ahead", "go ahead", "allow", "allow it", "allow now", "yes allow", "yes allow it", "yes do it", "do it", "confirm", "approve", "approved", "yes do that", "yeah do that", "yeah do it", "yes please do it", "yes please do"}  # fmt: skip
 _NO = {"no", "nope", "no thanks", "dont", "do not", "no dont", "deny", "dont do it", "no cancel", "no stop"} | _STOP
 # "Stop" in the ways people say it: a stopping word, and around it only words that add nothing
 _STOP_WORDS = frozenset("stop stopp cancel abort halt quiet silence enough".split())
@@ -64,7 +69,7 @@ _KEEP_GOING = re.compile(r"\b(?:not|never)\s+(?:to\s+|just\s+)?(?:stop|cancel|ab
 _LOOSE_STOP = re.compile(r"(?<!dont )(?<!not )\b(?:stop|cancel|shut up|be quiet)\b(?:\s+\w+){0,3}$")
 _END = {"thats all", "that is all", "thats it", "thats all for now", "im done", "stop listening", "go to sleep", "goodbye"}
 # Said without the wake phrase, these are small talk, not requests
-_FILLER = set("ok okay yeah yes yep no nope thanks thank you hmm um uh so well right alright good great nice cool wow oh hey hi hello bye sure perfect very much i see it".split())
+_FILLER = set("ok okay yeah yes yep no nope thanks thank you hmm um uh so well right alright good great nice cool wow oh hey hi hello bye sure perfect very much i see it fine done acha achha accha".split())
 # One word is usually noise or small talk, except these
 _ONE_WORD = set("enter return backspace escape delete undo redo copy paste cut save refresh reload back forward up down left right scroll next previous tab space play pause mute unmute maximize minimize close continue again more louder quieter".split())
 
@@ -119,9 +124,26 @@ def is_stop(text: str) -> bool:
     return core and set(words) <= _STOP_WORDS | _STOP_EXTRA
 
 
+def repeats_request(text: str, task: str) -> bool:
+    """True if `text` only says (a longer part of) the running `task` again, as people do when it seems slow."""
+    said, doing = _plain(text).split(), _plain(task).split()
+    while said and said[0] in _FILLER | {"please"}:
+        said = said[1:]
+    return len(said) >= 4 and len(doing) >= 6 and f" {' '.join(said)} " in f" {' '.join(doing)} "
+
+
 def is_own_voice(text: str, spoken: str) -> bool:
     """True if `text`, heard while Skydive was saying `spoken`, is only a piece of that: a trace of echo, not the user."""
     return bool(spoken) and f" {_plain(text)} " in f" {_plain(spoken)} "
+
+
+def _answer(plain: str) -> str:
+    """The reply to ASK without the end of that question, which the microphone may have caught: "that yes" is "yes"."""
+    said, asked = plain.split(), _plain(ASK).split()
+    for n in range(min(len(asked), len(said) - 1), 0, -1):
+        if said[:n] == asked[-n:]:
+            return " ".join(said[n:])
+    return plain
 
 
 class VoiceRouter:
@@ -134,7 +156,9 @@ class VoiceRouter:
         self._held = ""
         self._held_unaddressed = False
         self._asked = ""  # risky follow-up waiting for a yes
+        self._asked_until = 0.0
         self._just_asked = ""  # what the last thing heard was, if it was a request for Skydive
+        self._user_level = 0.0  # how loud the user talks to Skydive; 0: not known yet
 
     def complete(self, text: str) -> bool:
         """True if nothing more can be expected: a short built-in command such as "scroll down" or "next tab"."""
@@ -167,6 +191,11 @@ class VoiceRouter:
         self._asked = ""
 
     @property
+    def mid_request(self) -> bool:
+        """The user stopped in the middle of a sentence, and the rest is awaited."""
+        return bool(self._held) and self.armed
+
+    @property
     def armed(self) -> bool:
         return time.monotonic() < self.armed_until
 
@@ -179,9 +208,22 @@ class VoiceRouter:
         return self.armed or self.following
 
     def route(
-        self, text: str, *, busy: bool = False, confirming: bool = False, continues: bool = False, take_next: bool = False
+        self,
+        text: str,
+        *,
+        busy: bool = False,
+        confirming: bool = False,
+        continues: bool = False,
+        take_next: bool = False,
+        loudness: float = 0.0,
     ) -> tuple[str, str]:
-        """See _route. `continues`: the same voice went on right after the last utterance."""
+        """See _route. `continues`: the same voice went on right after the last utterance. `loudness`: 0 if unknown.
+
+        "quiet" is speech far quieter than the user's. Without the wake phrase it is someone else, and not for Skydive."""
+        addressed = bool(_WAKE.search(text))
+        invited = self.armed and not self._held  # "Hey Skydive" was just said, or the microphone button pressed
+        if not (addressed or invited or _WAKE_MISHEARD.match(text) or self._stops(text)) and self._is_quiet(loudness):
+            return "quiet", ""
         after_request, self._just_asked = self._just_asked, ""
         action, said = self._route(text, busy=busy, confirming=confirming, take_next=take_next)
         if action in {"ignore", "unsure"} and continues and after_request == "next" and busy and not confirming:
@@ -195,7 +237,20 @@ class VoiceRouter:
                 if busy:
                     said = f'The request went on: "{more}". Do all of it.'
         self._just_asked = action if action in {"command", "steer", "next"} else ""
+        if loudness > 0 and (addressed or action in {"command", "steer", "next", "ask", "yes"}):
+            # With the wake phrase it is surely the user, who may have moved or changed the microphone
+            known = 0.0 if addressed else self._user_level
+            self._user_level = 0.7 * known + 0.3 * loudness if known else loudness
         return action, said
+
+    def _is_quiet(self, loudness: float) -> bool:
+        return 0 < loudness < self._user_level * QUIETER_THAN_USER
+
+    @staticmethod
+    def _stops(text: str) -> bool:
+        """Stopping and refusing are always safe, so they count however quietly they are said."""
+        answer = _answer(_plain(text))
+        return is_stop(text) or is_stop(answer) or answer in _NO or answer in _STOP_MISHEARD
 
     def _route(
         self, text: str, *, busy: bool = False, confirming: bool = False, take_next: bool = False
@@ -212,21 +267,26 @@ class VoiceRouter:
             wakes = [m]
         said = text[wakes[-1].end() :].strip() if wakes else text.strip()
         plain = _plain(said)
-        stop = is_stop(text) or plain in _STOP
-        if confirming and busy and stop and "stop" in plain.split():
+        answer = _answer(plain) if confirming or self._asked else plain
+        stop = is_stop(text) or is_stop(answer) or answer in _STOP
+        if confirming and busy and stop and "stop" in answer.split():
             self.disarm()
             return "stop", ""  # the whole task, not only this step
-        if confirming and (plain in _NO or stop):
+        if confirming and (answer in _NO or stop):
             return "no", ""
-        if confirming and plain in _YES:
+        if confirming and answer in _YES:
             return "yes", ""
         if self._asked and (take_next or not busy) and not (busy and stop) and self.listening:
-            asked, self._asked = self._asked, ""
-            if plain in _YES:
+            if time.monotonic() > self._asked_until:
+                self._asked = ""
+            elif answer in _YES:
+                asked = self._asked
                 self.disarm()
                 return ("next" if busy else "command"), asked
-            if plain in _NO:
+            elif answer in _NO:
+                self._asked = ""
                 return "no", ""
+            # Anything else leaves the question open, unless it is a new request: noise must not take its place
         if not busy and plain in _END and (wakes or self.listening):
             self.disarm()
             return "stop", ""
@@ -252,7 +312,7 @@ class VoiceRouter:
         said = f"{self._held} {said}".strip()
         if unaddressed and _RISKY.search(said):
             self._held, self._held_unaddressed, self.armed_until = "", False, 0.0
-            self._asked = said
+            self._asked, self._asked_until = said, time.monotonic() + ASK_S
             self.follow_until = max(self.follow_until, time.monotonic() + ARMED_S)
             return "ask", said
         if _UNFINISHED.search(said) and not _COMPLETE.search(said):  # "open Firefox and …": the speaker is still thinking
@@ -277,7 +337,15 @@ class VoiceRouter:
 
 
 class _Silero:
-    """Streaming use of the voice detector that ships with faster-whisper (CPU, well under 1 ms per frame)."""
+    """Streaming use of the voice detector that ships with faster-whisper (CPU, well under 1 ms per frame).
+
+    It remembers what it heard, and after a long silence that memory makes it miss a short word such as "stop".
+    So in silence the memory is renewed: a new one first listens along, as it is unsure about its first frames.
+    """
+
+    RENEW_FRAMES = 94  # ~3 s
+    WARM_UP_FRAMES = 31  # ~1 s
+    QUIET_PROB = 0.2  # never renewed in the middle of a word
 
     def __init__(self) -> None:
         from faster_whisper.vad import get_vad_model
@@ -288,18 +356,41 @@ class _Silero:
     def reset(self) -> None:
         import numpy as np
 
-        self._h = np.zeros((1, 1, 128), dtype="float32")
-        self._c = np.zeros((1, 1, 128), dtype="float32")
         self._context = np.zeros(64, dtype="float32")
+        self._memory = self._blank()
+        self._next_memory: Any = None
+        self._age = 0  # frames that the memory in use has heard
+        self._next_age = 0
+
+    @staticmethod
+    def _blank() -> Any:
+        import numpy as np
+
+        return np.zeros((1, 1, 128), dtype="float32"), np.zeros((1, 1, 128), dtype="float32")
+
+    def _run(self, x: Any, memory: Any) -> tuple[float, Any]:
+        import numpy as np
+
+        out, h, c = self._session.run(None, {"input": x, "h": memory[0], "c": memory[1]})
+        return float(np.asarray(out).ravel()[0]), (h, c)
 
     def __call__(self, frame: bytes) -> float:
         import numpy as np
 
         audio = np.frombuffer(frame, dtype=np.int16).astype("float32") / 32768.0
         x = np.concatenate([self._context, audio])[None, :]
-        out, self._h, self._c = self._session.run(None, {"input": x, "h": self._h, "c": self._c})
         self._context = audio[-64:]
-        return float(np.asarray(out).ravel()[0])
+        prob, self._memory = self._run(x, self._memory)
+        self._age += 1
+        if self._next_memory is None:
+            if self._age >= self.RENEW_FRAMES and prob < self.QUIET_PROB:
+                self._next_memory, self._next_age = self._blank(), 0
+            return prob
+        next_prob, self._next_memory = self._run(x, self._next_memory)
+        self._next_age += 1
+        if self._next_age >= self.WARM_UP_FRAMES and max(prob, next_prob) < self.QUIET_PROB:
+            self._memory, self._age, self._next_memory = self._next_memory, self._next_age, None
+        return prob
 
 
 class Segmenter:
@@ -315,6 +406,7 @@ class Segmenter:
         self._ended_at: int | None = None  # when the last utterance stopped, in frames
         self._ended_level = 0.0
         self.continued = False  # the utterance returned last went on from the one before it
+        self.loudness = 0.0  # of the utterance returned last
         self._next()
 
     def _next(self) -> None:
@@ -343,6 +435,7 @@ class Segmenter:
         """End the utterance now."""
         pcm = self.so_far
         self.continued = self._goes_on and self._loud >= self._ended_level * 0.5  # much quieter: someone else
+        self.loudness = self._loud
         self._ended_at, self._ended_level = self._clock - self._silent, self._loud
         self._next()
         return pcm
@@ -398,6 +491,7 @@ def stop_word_stt(fallback: Callable[[bytes, int], str]) -> Callable[[bytes, int
                     np.frombuffer(pcm, dtype=np.int16).astype("float32") / 32768.0,
                     language="en",
                     beam_size=1,
+                    temperature=0.0,  # no random guesses
                     without_timestamps=True,
                     condition_on_previous_text=False,
                     max_new_tokens=24,
@@ -556,7 +650,7 @@ class HandsFreeListener:
         self,
         *,
         transcribe: Callable[[bytes, int], str],
-        on_text: Callable[[str, float, bool], None],
+        on_text: Callable[[str, float, bool, float], None],
         on_tick: Callable[[], None] = lambda: None,
         on_error: Callable[[str], None] = lambda _m: None,
         is_muted: Callable[[], bool] = lambda: False,
@@ -687,6 +781,7 @@ class HandsFreeListener:
         looked = False  # this pause was already sent for a first transcript
         delayed: list[bytes] = []
         over = own = ""  # what Skydive was saying when the user began to talk
+        recent, recent_until = "", 0.0  # the same, and for a moment after it
         while not self._stop.is_set():
             frame = proc.stdout.read(FRAME_BYTES)
             if len(frame) < FRAME_BYTES:
@@ -712,6 +807,8 @@ class HandsFreeListener:
             was_active = segmenter.active
             if not was_active:
                 own = self._own_speech()
+                if own:
+                    recent, recent_until = own, now + OWN_TAIL_S
             pcm = segmenter.feed(frame, over_speech=bool(own), user=user)
             if pcm is None and segmenter.active:
                 if segmenter.silent_s == 0.0:
@@ -720,14 +817,14 @@ class HandsFreeListener:
                     looked = True
                     self._pause += 1
                     try:
-                        self._queue.put_nowait((self._pause, segmenter.so_far, False, False, ""))
+                        self._queue.put_nowait((self._pause, segmenter.so_far, False, False, "", 0.0))
                     except queue.Full:
                         pass
                 elif looked and segmenter.silent_s >= END_SILENCE_SHORT_S and self._early[0] == self._pause:
                     if self._is_complete(self._early[1]):
                         pcm = segmenter.finish()
             if not was_active and segmenter.active:
-                over = own
+                over = own or (recent if now < recent_until else "")
                 self.speaking = True  # before Skydive falls silent, so that nothing else starts to talk in between
                 if self._on_speech_start is not None:
                     try:
@@ -739,7 +836,7 @@ class HandsFreeListener:
                 try:
                     if not looked:
                         self._pause += 1
-                    self._queue.put_nowait((self._pause, pcm, True, segmenter.continued, over))
+                    self._queue.put_nowait((self._pause, pcm, True, segmenter.continued, over, segmenter.loudness))
                 except queue.Full:
                     self.pending -= 1
                 looked = False
@@ -752,7 +849,7 @@ class HandsFreeListener:
     def _work(self) -> None:
         while not self._stop.is_set():
             try:
-                pause, pcm, final, continued, over = self._queue.get(timeout=0.5)
+                pause, pcm, final, continued, over, loudness = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             if not final and pause != self._pause:
@@ -767,7 +864,7 @@ class HandsFreeListener:
                 if not final:
                     self._early = (pause, text, ms)
                 elif text and not self._stop.is_set() and not is_own_voice(text, over):
-                    self._on_text(text, ms, continued)
+                    self._on_text(text, ms, continued, loudness)
             except Exception as exc:
                 if final:
                     self._on_error(f"Voice error: {exc}")

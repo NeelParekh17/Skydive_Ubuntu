@@ -52,7 +52,7 @@ sudo apt install ./skydive-ubuntu_*_amd64.deb   # also upgrades an older version
 sudo apt remove skydive-ubuntu                  # removes the app; your settings in ~/.config/skydive stay
 ```
 
-The package keeps its Python environment in `/opt/skydive-ubuntu`, which only an administrator can change. GPU setup is therefore `sudo skydive setup gpu`, and it has to be run again after an upgrade.
+The package keeps its Python environment in `/opt/skydive-ubuntu`, which only an administrator can change. GPU setup is therefore `sudo skydive setup gpu`. Updates from 0.2.2 on set it up again by themselves.
 
 ## 3. Optional NVIDIA GPU Setup (CUDA 12)
 
@@ -100,6 +100,7 @@ tts_voice = "af_heart"               # Kokoro voice or weighted blend (e.g. "af_
 tts_speed = 1.00
 talk_shortcut = "ctrl+space"
 hands_free = false                   # Always listen locally for "Hey Skydive ..." (requires local STT)
+check_updates = true                 # Ask GitHub once a day for the number of the latest release
 barge_in = true                      # Skydive goes quiet and listens when you talk; false: only "stop" interrupts it
 follow_up_seconds = 60
 

@@ -17,7 +17,7 @@ from ..instant import intent_to_command_line, is_browser, match_instant, normali
 from ..memory import MemoryStore
 from ..notes import AppNotesStore
 from ..providers import Provider, ProviderError, get_provider
-from ..providers.base import blip_delay
+from ..providers.base import blip_delay, error_message
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
 from ..safety.shield import PrivacyShield
@@ -44,7 +44,8 @@ _OPEN_ONLY = re.compile(r"^(?:\W*(?:hey|ok|okay|please|so|now|can you)\b)*\W*(?:
 _NEEDS_SCREEN = re.compile(
     r"\b(?:click|press|type|button|select|fill|scroll|play|this|here|screen|page|window|close|reply|write|first|second|"
     r"give|prompt|create|make|ask|tell|add|delete|remove|edit|put|set|enter|use|run|start|change|rename|install|"
-    r"last|log ?in|sign|download|settings?|message|send|copy|paste|tabs?)\b",
+    r"last|log ?in|sign|download|settings?|message|send|copy|paste|tabs?|chats?|conversations?|threads?|posts?|links?|"
+    r"results?|notifications?|comments?|third|next|previous|latest)\b",
     re.I,
 )
 
@@ -399,6 +400,7 @@ class BrainAgent:
             task_item.status = "error"
             task_item.summary = msg
             return RunResult(ok=False, summary=msg, error=msg, task=task_item, instant=True)
+        self.executor.forget_windows()
         if self._numbered_window[0]:
             self.executor.pin_window(self._numbered_window[0])
         frame = Frame(jpeg=b"", width=1280, height=720)
@@ -423,7 +425,7 @@ class BrainAgent:
         task_item.summary = msg
         if ok and mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake and not self.killswitch.stopped:
             # The click may have changed what is on screen, so the numbers are drawn again
-            await asyncio.sleep(0.4)
+            await self._raise_opened_window()
             await self._handle_numbers("show", "", task_text=task_text, mode=mode, cb=cb, telemetry=telemetry)
         return RunResult(
             ok=ok,
@@ -705,6 +707,7 @@ class BrainAgent:
         if mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake and await asyncio.to_thread(screen_locked):
             return self._instant_reply("; ".join(lines), mode, False, LOCKED)
         self.executor.pin_window(window)  # an earlier request's window says nothing about these lines
+        self.executor.forget_windows()
         self._task_seq += 1
         task_item = TaskItem(id=self._task_seq, text="; ".join(lines), mode=mode)
         self.tasks[task_item.id] = task_item
@@ -740,6 +743,8 @@ class BrainAgent:
                 any_failed = True
                 break
         executed += [f"{raw} -> skipped" for raw in lines[len(executed) :]]
+        if mode == Mode.DRIVE and not self.fake:
+            await self._raise_opened_window()
 
         overall_ok = not self.killswitch.stopped and not any_failed and bool(executed)
         task_item.status = "stopped" if self.killswitch.stopped else ("done" if overall_ok else "error")
@@ -803,6 +808,10 @@ class BrainAgent:
         return self._instant_reply(
             task_text, mode or Mode.parse(self.config.default_mode), False, self.killswitch.reason or "Stopped by user."
         )
+
+    async def _raise_opened_window(self) -> None:
+        """Give the app a moment to react, then bring a window it opened to the front."""
+        await asyncio.to_thread(self.executor.raise_opened_window, settle_s=0.4)
 
     async def _unverified(self, verbs: list[str], before, *, turn: int = 1) -> str:
         """Why `done` cannot be trusted yet, or "" if it can."""
@@ -928,6 +937,7 @@ class BrainAgent:
         self.executor.user_mouse.reset()
         self.executor.waited_for_mouse_s = 0.0
         self.executor.pin_window(0)  # the previous request's window says nothing about this one
+        self.executor.forget_windows()
         shortcut_error = ""
 
         # ---- 1. Instant command fast path (< 5ms, zero LLM call, works offline!) ----
@@ -974,6 +984,9 @@ class BrainAgent:
                         task_item.summary = msg
                         task_item.finished_at = time.time()
                         self._emit_state(cb, CompanionState.DONE if ok else CompanionState.ERROR, msg)
+                        may_open = cmd.verb in {"click", "double"} or (cmd.verb == "press" and "return" in cmd.args["keys"])
+                        if ok and may_open and effective_mode == Mode.DRIVE and not self.fake:
+                            await self._raise_opened_window()
                         return RunResult(
                             ok=ok,
                             summary=msg,
@@ -1089,6 +1102,7 @@ class BrainAgent:
                     frame = Frame(jpeg=b"", width=1280, height=720)
                 elif drive_live:
                     self.executor.pin_window(0)
+                    await asyncio.to_thread(self.executor.raise_opened_window)  # one that came late
                     self.executor.focus_work_window()
                     front = work_window()
                     self.executor.pin_window(front.xid if front else 0)
@@ -1404,6 +1418,7 @@ class BrainAgent:
 
                 dispatch_task = self._dispatching = asyncio.create_task(_dispatcher())
 
+                self._emit_state(cb, CompanionState.THINKING, "Waiting for the model…")
                 # Stream tokens from model with single transient-blip retry
                 for attempt in range(2):
                     try:
@@ -1444,6 +1459,8 @@ class BrainAgent:
                     force_vision = True
                     continue
                 if turn_done:
+                    if drive_live and set(turn_verbs) & MUTATING:
+                        await self._raise_opened_window()
                     pending_error = ""
                     break
                 if turn_acted:
@@ -1476,6 +1493,8 @@ class BrainAgent:
                 if effective_mode == Mode.DRY_RUN or self.fake:
                     continue
                 mutated = bool(set(turn_verbs) & MUTATING)
+                if mutated and drive_live:
+                    await self._raise_opened_window()
                 if set(turn_verbs) & {
                     "open",
                     "click",
@@ -1488,7 +1507,7 @@ class BrainAgent:
                 } and (web or "open" in turn_verbs):
                     # Page loads: new title first (if any), then wait for the picture to stop changing
                     await asyncio.to_thread(self._wait_for_page, front_title, set(turn_verbs))
-                else:
+                elif not (mutated and drive_live):
                     await asyncio.sleep(0.35)
 
                 # Escalate next turn to hybrid Vision + Tree whenever anything went wrong, was uncertain,
@@ -1546,7 +1565,9 @@ class BrainAgent:
             )
 
         except Exception as exc:
-            err_msg = f"{shortcut_error}. Then: {exc}" if shortcut_error else str(exc)
+            err_msg = error_message(exc, self.provider.model)
+            if shortcut_error:
+                err_msg = f"{shortcut_error}. Then: {err_msg}"
             task_item.status = "error"
             task_item.summary = err_msg
             task_item.finished_at = time.time()
@@ -1635,7 +1656,7 @@ class BrainAgent:
             self._emit_state(cb, CompanionState.DONE, "Ready")
             return RunResult(ok=True, summary=reply, task=task_item, turns=1, answer_text=reply)
         except Exception as exc:
-            err = str(exc)
+            err = error_message(exc, self.provider.model)
             task_item.status = "error"
             task_item.summary = err
             self._emit_state(cb, CompanionState.ERROR, err[:80])

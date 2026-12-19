@@ -19,11 +19,11 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, AsyncIterator, Sequence
+from typing import IO, Any, AsyncIterator, Sequence
 
 from ..commands import NORM1000
 from ..types import Frame, Message
-from .base import ProviderError, StreamTiming
+from .base import ProviderError, StreamTiming, is_usage_limit
 
 # Friendly short aliases accepted after `agy:`
 MODEL_ALIASES: dict[str, tuple[str, str]] = {
@@ -110,6 +110,7 @@ class AgyProvider:
     ready. Each process serves exactly one request, so no context leaks between turns.
     """
 
+    cli_name = "Antigravity CLI"
     supports_images = True
     # Gemini 4 models output 0-1000 normalized grid coordinates natively
     coordinate_space = NORM1000
@@ -202,31 +203,36 @@ class AgyProvider:
                     os.close(fd)
                 os.chmod(tmp_name, 0o600)
 
-            prompt_text = _build_prompt(messages, temp_paths)
-            while True:
-                session, prewarmed = await self._take()
-                emitted = False
-                try:
-                    async for delta in self._ask(session, prompt_text):
-                        emitted = True
-                        yield delta
-                    break
-                except (ProviderError, OSError) as exc:
-                    # An idle process may have gone stale; retry until we get a fresh one
-                    if emitted or not prewarmed:
-                        if isinstance(exc, ProviderError):
-                            raise
-                        raise ProviderError(f"Antigravity CLI failed: {exc}") from exc
-                finally:
-                    session.kill()
-                    await session.proc.wait()  # immediate after SIGKILL; avoids leaking the transport
-            self.timing.mark_done()
+            async for delta in self._answer(_build_prompt(messages, temp_paths)):
+                yield delta
         finally:
             for p in temp_paths:
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    async def _answer(self, prompt: Any) -> AsyncIterator[str]:
+        """Ask a warm process if there is one, else a new one, and always end it afterwards."""
+        session, may_retry = await self._take()
+        while True:
+            emitted = False
+            try:
+                async for delta in self._ask(session, prompt):
+                    emitted = True
+                    yield delta
+                break
+            except (ProviderError, OSError) as exc:
+                # An idle process may have gone stale, so ask a fresh one, once
+                if emitted or not may_retry or is_usage_limit(exc):
+                    if isinstance(exc, ProviderError):
+                        raise
+                    raise ProviderError(f"{self.cli_name} failed: {exc}") from exc
+            finally:
+                session.kill()
+                await session.proc.wait()  # immediate after SIGKILL; avoids leaking the transport
+            session, may_retry = await self._spawn(), False
+        self.timing.mark_done()
 
     async def _ask(self, session: _Session, prompt_text: str) -> AsyncIterator[str]:
         """Send one prompt and yield text until its `result` event (without waiting for process exit)."""

@@ -190,7 +190,7 @@ def test_listener_stops_its_recorder():
     pytest.importorskip("faster_whisper")
     lst = HandsFreeListener(
         transcribe=lambda p, r: "x",
-        on_text=lambda t, ms: None,
+        on_text=lambda *_: None,
         command=[sys.executable, "-c", "import sys,time\nwhile 1: sys.stdout.buffer.write(b'\\0'*1024); time.sleep(.03)"],
     )
     lst.start()
@@ -254,7 +254,7 @@ def test_listener_transcribes_once_during_the_pause(monkeypatch):
 
         lst = HandsFreeListener(
             transcribe=transcribe,
-            on_text=lambda t, _ms, _c, heard=heard: heard.append((t, time.monotonic())),
+            on_text=lambda t, _ms, _c, _l, heard=heard: heard.append((t, time.monotonic())),
             is_complete=VoiceRouter().complete,
             command=[sys.executable, "-c", code],
         )
@@ -327,6 +327,28 @@ def test_a_question_holds_no_word_that_means_yes():
             assert VoiceRouter().route(" ".join(words[i:j]), confirming=True)[0] != "yes"
 
 
+def test_an_answer_counts_with_the_end_of_the_question_before_it():
+    """Heard in real use: "that. Yes." was taken for a new request, and the task stopped before was done again."""
+    request = "Send Hi to Sahil Shahane"
+    for heard, expected in [
+        ("that. Yes.", ("command", request)),
+        ("Should I do that? Yes.", ("command", request)),
+        ("do that? No.", ("no", "")),
+        ("Should I do that? Stop.", ("no", "")),
+        ("that", None),  # only the echo: no answer
+    ]:
+        r = VoiceRouter()
+        r.follow(60)
+        assert r.route(request)[0] == "ask"
+        if expected:
+            assert r.route(heard) == expected
+        else:
+            assert r.route(heard)[0] == "unsure"
+            assert r.route("yes") == ("command", request)
+    assert VoiceRouter().route("that. Yes.", confirming=True)[0] == "yes"
+    assert VoiceRouter().route("that. No.", confirming=True)[0] == "no"
+
+
 def test_talking_over_skydive_silences_it_and_keeps_the_whole_sentence(monkeypatch):
     class Voice:  # a frame is speech if it is loud
         def __call__(self, frame):
@@ -350,7 +372,7 @@ def test_talking_over_skydive_silences_it_and_keeps_the_whole_sentence(monkeypat
 
     listener = HandsFreeListener(
         transcribe=transcribe,
-        on_text=lambda text, _ms, _c: heard.append(text),
+        on_text=lambda text, _ms, _c, _l: heard.append(text),
         on_speech_start=saying.clear,
         own_speech=lambda: saying[0] if saying else "",
         command=[sys.executable, "-c", code],
@@ -392,3 +414,140 @@ def test_a_request_that_may_go_on_waits_only_briefly():
 )
 def test_corrections_go_to_the_running_task(text, action):
     assert VoiceRouter().route(text, busy=True, take_next=True) == (action, text)
+
+
+def test_voice_detector_renews_its_memory_only_in_silence():
+    """After a minute of silence the detector's old memory made it miss a short "stop"."""
+    import numpy as np
+
+    from skydive.audio.handsfree import FRAME_BYTES, _Silero
+
+    class Session:
+        """Reports how long the memory in use is; speech (a loud frame) scores high."""
+
+        def run(self, _outputs, inputs):
+            loud = float(np.abs(inputs["input"][0, 64:]).max()) > 0.1
+            return np.array([0.9 if loud else 0.01]), inputs["h"] + 1, inputs["c"]
+
+    detector = _Silero.__new__(_Silero)
+    detector._session = Session()
+    detector.reset()
+    silence, speech = b"\0" * FRAME_BYTES, b"\xff\x3f" * (FRAME_BYTES // 2)
+    limit = _Silero.RENEW_FRAMES + _Silero.WARM_UP_FRAMES
+
+    def heard() -> int:
+        return int(detector._memory[0].max())
+
+    for _ in range(2000):
+        detector(silence)
+        assert heard() <= limit
+    assert heard() >= _Silero.WARM_UP_FRAMES  # a blank memory is never used
+
+    before = heard()
+    for n in range(1, 301):
+        assert detector(speech) == 0.9
+        assert heard() == before + n  # not swapped while someone talks
+
+
+def test_a_question_survives_noise_until_it_is_answered():
+    """Noise between "Should I do that?" and "Yes" used to throw the request away, so the yes did something else."""
+    router = VoiceRouter()
+    router.follow(60)
+    request = "send a prompt to Antigravity"
+    assert router.route(request) == ("ask", request)
+    assert router.route("Hmm.")[0] == "ignore"
+    assert router.route("Dis...")[0] == "unsure"
+    assert router.route("Yes.") == ("command", request)
+
+    router.follow(60)
+    assert router.route(request)[0] == "ask"
+    assert router.route("open the first mail") == ("command", "open the first mail")  # a new request replaces it
+    router.follow(60)
+    assert router.route("Yes.")[0] == "ignore"
+
+    assert router.route(request)[0] == "ask"
+    router._asked_until = 0.0
+    assert router.route("Yes.")[0] == "ignore"  # much too late
+
+
+def test_repeating_the_running_request_is_not_a_new_one():
+    from skydive.audio.handsfree import repeats_request
+
+    task = "Okay, open the OBS studio and stop the recording"
+    assert repeats_request("Open the OBS Studio.", task)
+    assert repeats_request("and stop the recording.", task)
+    assert not repeats_request("stop the streaming too", task)
+    assert not repeats_request("next slide", "next slide")
+
+
+@pytest.mark.parametrize(
+    "passes, text, looks",
+    [
+        ([[("and open the door.", -2.1, 0.7)], [("you", -0.9, 0.3)]], "", 2),  # noise
+        ([[("go to the next video", -1.9, 0.9)], [("we have to", -1.6, 0.9)]], "", 2),
+        ([[("No", -1.2, 0.2)], [("No", -0.7, 0.2)]], "No", 2),  # a short word that the vocabulary hid
+        ([[("open the chat", -0.3, 0.8)]], "open the chat", 1),
+        ([[("go go go go", -0.2, 3.0)], [("Thank you.", -0.4, 0.6)]], "", 2),
+        ([[]], "", 1),
+    ],
+)
+def test_whisper_does_not_invent_requests(monkeypatch, passes, text, looks):
+    import numpy as np
+
+    from skydive.audio.stt import LocalFasterWhisperSTT
+
+    calls = []
+
+    class Segment:
+        no_speech_prob = 0.0
+
+        def __init__(self, text, logprob, ratio):
+            self.text, self.avg_logprob, self.compression_ratio = text, logprob, ratio
+
+    class Model:
+        def transcribe(self, _audio, **options):
+            calls.append(options)
+            return iter([Segment(*s) for s in passes[len(calls) - 1]]), None
+
+    backend = LocalFasterWhisperSTT("large-v3-turbo", "en")
+    monkeypatch.setattr(backend, "_get_model", lambda: Model())
+    pcm = (np.ones(16000) * 3000).astype("int16").tobytes()
+    assert backend._transcribe_sync(pcm, 16000) == text
+    assert len(calls) == looks and all(c["temperature"] == 0.0 for c in calls)
+
+
+def test_a_quiet_voice_in_the_room_is_not_the_user():
+    """From a recording: during a spoken task someone in the background, 17 dB quieter, said "Please don't be wrong"."""
+    r = VoiceRouter()
+    assert r.route("Hey Skydive, open Canva", loudness=0.17)[0] == "command"
+    during = {"busy": True, "take_next": True}
+    assert r.route("Please don't be wrong.", loudness=0.024, **during) == ("quiet", "")
+    assert r.route("No, the other one.", loudness=0.024, **during)[0] == "quiet"  # nor may it correct the task
+    assert r.route("Check the disk space", loudness=0.09, **during)[0] == "next"  # the user, a bit further away
+    assert r.route("Stop.", loudness=0.024, **during)[0] == "stop"  # always safe
+    r.follow(20)
+    assert r.route("open the second video", loudness=0.024)[0] == "quiet"
+    assert r.route("delete this repository", loudness=0.17)[0] == "ask"
+    assert r.route("Yes.", loudness=0.024)[0] == "quiet"  # nobody else may agree to it
+    assert r.route("Yes.", loudness=0.11) == ("command", "delete this repository")
+    r.route("Hey Skydive, open Firefox and", loudness=0.17)
+    assert r.route("what a day", loudness=0.024)[0] == "quiet"  # not a part of the request
+    assert r.route("open YouTube", loudness=0.17) == ("command", "open Firefox and open YouTube")
+
+
+def test_the_wake_phrase_works_at_any_volume_and_sets_the_level():
+    r = VoiceRouter()
+    r.follow(20)
+    assert r.route("open YouTube", loudness=0.02)[0] == "command"  # nothing to compare with yet
+    r.route("Hey Skydive, open Gmail", loudness=0.2)
+    assert r.route("Hey Skydive, open Canva", loudness=0.02)[0] == "command"  # now sitting further away
+    r.follow(20)
+    assert r.route("open GitHub", loudness=0.02)[0] == "command"
+    r.follow(20)
+    assert r.route("open GitHub")[0] == "command"  # loudness unknown
+
+
+def test_segmenter_measures_how_loud_an_utterance_was():
+    seg = Segmenter(lambda f: 0.9 if any(f) else 0.0)
+    levels = [seg.loudness for f in _frames([(1, 6000), (3, 0), (1, 600), (3, 0)]) if seg.feed(f)]
+    assert len(levels) == 2 and levels[1] == pytest.approx(levels[0] / 10, rel=0.1) and levels[1] > 0

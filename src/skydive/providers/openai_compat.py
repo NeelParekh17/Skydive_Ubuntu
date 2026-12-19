@@ -12,7 +12,7 @@ from ..commands import model_coordinate_space
 from ..secrets import KEYLESS_VENDORS
 from ..types import Frame, Message
 from ._http import is_loopback_url, sse_json
-from .base import ProviderError, StreamTiming
+from .base import THINKING_HEADROOM, ProviderError, StreamTiming, thinks_by_default
 
 
 def build_payload(
@@ -22,6 +22,7 @@ def build_payload(
     max_tokens: int,
     *,
     think_off: bool = False,
+    low_effort: bool = False,
 ) -> dict[str, Any]:
     out: list[dict[str, Any]] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
@@ -43,6 +44,10 @@ def build_payload(
     if think_off:
         payload["think"] = False
         payload["reasoning_effort"] = "none"
+    if low_effort:
+        payload["reasoning"] = {"effort": "low"}
+        payload["max_tokens"] = max_tokens + THINKING_HEADROOM
+        del payload["temperature"]  # these models do not take one
     return payload
 
 
@@ -88,7 +93,10 @@ class OpenAICompatibleProvider:
             raise ProviderError(f"No API key configured for {self.vendor} (save in Settings or set env var).")
 
         self.timing = StreamTiming()
-        payload = build_payload(self.model, messages, images, max_tokens, think_off=self.think_off)
+        low_effort = self.vendor == "openrouter" and thinks_by_default(self.model)
+        payload = build_payload(
+            self.model, messages, images, max_tokens, think_off=self.think_off, low_effort=low_effort
+        )
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self._headers(),

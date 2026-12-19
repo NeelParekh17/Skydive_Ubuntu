@@ -407,6 +407,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         right_v.setSpacing(0)
 
         right_v.addWidget(self._build_top_bar())
+        right_v.addWidget(self._build_update_bar())
         right_v.addWidget(self._build_chat_area(), 1)
         right_v.addWidget(self._build_composer_area())
         main_h.addWidget(right, 1)
@@ -491,6 +492,34 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         lay.addWidget(btn_settings)
 
         return bar
+
+    def _build_update_bar(self) -> QtWidgets.QFrame:
+        """One line above the chat, only there when a new version can be installed."""
+        self.update_bar = QtWidgets.QFrame()
+        self.update_bar.setObjectName("UpdateBar")
+        self.update_bar.setStyleSheet("QFrame#UpdateBar { background-color: #18181B; border-bottom: 1px solid #27272A; }")
+        lay = QtWidgets.QHBoxLayout(self.update_bar)
+        lay.setContentsMargins(16, 8, 16, 8)
+        lay.setSpacing(8)
+        self.lbl_update = QtWidgets.QLabel()
+        self.lbl_update.setWordWrap(True)
+        self.btn_update_notes = QtWidgets.QPushButton("What's new")
+        self.btn_update_later = QtWidgets.QPushButton("Later")
+        self.btn_update = QtWidgets.QPushButton("Update now")
+        for btn in (self.btn_update_notes, self.btn_update_later):
+            btn.setObjectName("GhostBtn")
+        self.btn_update.setObjectName("Primary")
+        lay.addWidget(self.lbl_update, 1)
+        for btn in (self.btn_update_notes, self.btn_update_later, self.btn_update):
+            lay.addWidget(btn)
+        self.update_bar.setVisible(False)
+        return self.update_bar
+
+    def show_update(self, text: str, *, busy: bool = False) -> None:
+        self.lbl_update.setText(text)
+        for btn in (self.btn_update_notes, self.btn_update_later, self.btn_update):
+            btn.setVisible(not busy)
+        self.update_bar.setVisible(True)
 
     def _build_chat_area(self) -> QtWidgets.QScrollArea:
         self.scroll = QtWidgets.QScrollArea()

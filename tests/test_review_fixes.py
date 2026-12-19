@@ -282,6 +282,78 @@ def test_positions_count_from_the_visible_window_in_gtk4_and_from_the_shadow_in_
     assert atspi.window_origin_wayland(4, "Other", (700, 520)) == (900, 50)
 
 
+def test_positions_in_qt_count_from_below_its_title_bar(monkeypatch):
+    """OBS: "Stop Recording" was placed 30 pixels too high, where "Start Streaming" is."""
+    from skydive.ubuntu import atspi
+
+    qt64 = {"pid": 4, "title": "A", "x": 0, "y": 32, "width": 426, "height": 253, "buffer_x": 0, "buffer_y": 32, "active": True}
+    newer = {"pid": 5, "title": "B", "x": 0, "y": 32, "width": 422, "height": 260, "buffer_x": -10, "buffer_y": 22, "active": True}
+    monkeypatch.setattr(atspi.shell_ext, "available", lambda: True)
+    monkeypatch.setattr(atspi.shell_ext, "list_windows", lambda: [qt64, newer])
+    assert atspi.window_origin_wayland(4, "A", (420, 220)) == (3, 62)
+    assert atspi.window_origin_wayland(5, "B", (420, 220)) == (1, 71)
+
+
+def _dark_button(draw_sign, fill=40):
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (640, 360), (fill, fill, fill))
+    draw_sign(ImageDraw.Draw(img))
+    return img
+
+
+def test_another_small_button_in_a_dark_window_is_noticed(monkeypatch):
+    """A notification went away and its x had become Firefox's +: hardly any pixel changed, and a new tab opened."""
+    import io
+
+    from skydive.types import Frame
+    from skydive.ubuntu.capture import ScreenCapturer
+
+    def cross(d):
+        d.line((312, 172, 328, 188), fill=(210, 210, 210), width=2)
+        d.line((328, 172, 312, 188), fill=(210, 210, 210), width=2)
+
+    def plus(d):
+        d.line((320, 170, 320, 190), fill=(210, 210, 210), width=2)
+        d.line((310, 180, 330, 180), fill=(210, 210, 210), width=2)
+
+    buf = io.BytesIO()
+    _dark_button(cross).save(buf, "JPEG", quality=75)
+    frame = Frame(jpeg=buf.getvalue(), width=640, height=360, screen_x=0, screen_y=0, screen_width=640, screen_height=360)
+    area = (0, 0, 640, 360)
+    assert not ScreenCapturer.patch_changed(frame, 320, 180, _dark_button(cross), area)
+    assert not ScreenCapturer.patch_changed(frame, 320, 180, _dark_button(cross, fill=52), area)  # the mouse is over it
+    assert ScreenCapturer.patch_changed(frame, 320, 180, _dark_button(plus), area)
+    assert ScreenCapturer.patch_changed(frame, 320, 180, _dark_button(lambda d: None), area)
+
+    from skydive.ubuntu.atspi import AtspiBridge
+    from skydive.ubuntu.executor import UbuntuExecutor
+
+    executor = UbuntuExecutor(capturer=ScreenCapturer(fake=True), atspi=AtspiBridge(fake=True), fake=True)
+    assert executor._target_changed(frame, 320, 180, _dark_button(plus), area)
+    assert not executor._target_changed(frame, 322, 180, _dark_button(plus), area)  # a video: refused only once
+
+
+def test_switches_get_a_real_click_in_drive_mode():
+    from types import SimpleNamespace
+
+    from skydive.types import Mode, UIElement
+    from skydive.ubuntu.atspi import AtspiBridge
+    from skydive.ubuntu.capture import ScreenCapturer
+    from skydive.ubuntu.executor import UbuntuExecutor
+
+    executor = UbuntuExecutor(capturer=ScreenCapturer(fake=True), atspi=AtspiBridge(fake=True), fake=True)
+    executor.fake, executor._xtest = False, SimpleNamespace(available=True)
+    executor.screen_size = lambda: (1920, 1080)
+
+    def needs(mode=Mode.DRIVE, **kw):
+        return executor._needs_real_click(UIElement(**{"id": 1, "role": "checkbox", "x": 900, "y": 600, "width": 200, "height": 25} | kw), mode)
+
+    assert needs() and needs(role="toggle button")
+    assert not needs(mode=Mode.BACKGROUND) and not needs(role="button")
+    assert not needs(width=1, height=1) and not needs(ref_id="cdp:4")
+
+
 def test_button_inside_a_button_is_listed_once():
     from skydive.ubuntu.atspi import _drop_wrappers
 
@@ -788,3 +860,45 @@ def test_an_answer_is_spoken_although_the_next_request_waits(app, monkeypatch):
     app._next_voice_task = "open YouTube"
     app._ui_run_finished(True, "Opened Firefox.", "")
     assert len(said) == 1  # only answers, not every "Done"
+
+
+def _typing(looks_until_text: int | None):
+    """An executor whose app draws typed text only at the given look after typing (None: never)."""
+    from PIL import Image, ImageDraw
+
+    from skydive.ubuntu.executor import UbuntuExecutor
+
+    empty = Image.new("RGB", (400, 100), "black")
+    full = empty.copy()
+    ImageDraw.Draw(full).text((60, 34), "Hello! Testi", fill="white")
+    typed: list[str] = []
+    looks = [0]
+
+    def grab(self):
+        looks[0] += bool(typed)
+        return full if looks_until_text is not None and looks[0] >= looks_until_text else empty
+
+    cap = type("Cap", (ScreenCapturer,), {"grab": grab})(fake=True)
+    ex = UbuntuExecutor(capturer=cap, atspi=None, fake=True)
+    ex._type_text_drive = lambda text: (typed.append(text) or True, "")
+    return ex, typed
+
+
+def test_text_that_a_busy_app_shows_late_is_still_seen(monkeypatch):
+    """From a recording: Firefox showed the first letters 1.4 s late, and the message stayed at "Hello! Testi"."""
+    slept = []
+    monkeypatch.setattr("skydive.ubuntu.executor.time.sleep", slept.append)
+    ex, typed = _typing(looks_until_text=12)
+    ok, msg = ex._type_and_check("Hello! Testing the contact form.")
+    assert ok and "".join(typed) == "Hello! Testing the contact form." and msg == "typed 32 chars"
+    assert sum(slept) > 1.9
+
+
+def test_typing_into_nothing_says_how_far_it_got_and_can_be_stopped(monkeypatch):
+    monkeypatch.setattr("skydive.ubuntu.executor.time.sleep", lambda _s: None)
+    ex, typed = _typing(looks_until_text=None)
+    ok, msg = ex._type_and_check("Hello! Testing the contact form.")
+    assert not ok and typed == ["Hello! Testi"] and 'stopped after "Hello! Testi"' in msg
+    ex, typed = _typing(looks_until_text=None)
+    ex.should_stop = lambda: bool(typed)
+    assert ex._type_and_check("Hello! Testing")[1] == "stopped while typing"

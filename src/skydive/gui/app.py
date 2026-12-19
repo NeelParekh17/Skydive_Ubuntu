@@ -13,10 +13,19 @@ import threading
 import time
 from typing import Callable
 
-from ..audio.handsfree import HandsFreeListener, StopSpotter, VoiceRouter, is_local_stt, is_stop, stop_word_stt
+from ..audio.handsfree import (
+    ASK,
+    HandsFreeListener,
+    StopSpotter,
+    VoiceRouter,
+    is_local_stt,
+    is_stop,
+    repeats_request,
+    stop_word_stt,
+)
 from ..audio.recorder import MicRecorder, playback_command
 from ..audio.stt import get_stt
-from ..audio.spoken import spoken_result
+from ..audio.spoken import asks_user, spoken_result
 from ..audio.tts import LocalSpeaker, preload_tts
 from ..brain.loop import BrainAgent, RunCallbacks
 from ..chat_store import ChatMessage
@@ -24,20 +33,20 @@ from ..config import Config, data_dir
 from ..consent import format_disclosure, record_consent, unaccepted_services
 from ..safety.gate import Verdict
 from ..types import CompanionState, Message, Mode, OverlayShape
+from .. import updater
 from ..ubuntu.env import is_wayland, screen_locked, stop_shortcut
 from ..ubuntu.hotkeys import GlobalInputMonitor
 from .main_window import SkydiveMainWindow
 from .onboarding import OnboardingWizard
 from .overlay import AnswerCardWindow, CompanionOverlay, ConfirmationPillWindow
 from .popover import CommandPopover
-from .qt_compat import QtCore, QtWidgets, TrayTrigger, exec_app, exec_dialog
+from .qt_compat import QtCore, QtGui, QtWidgets, TrayTrigger, exec_app, exec_dialog
 from .replay import ReplayDialog
 from .sandbox import PracticeSandboxWindow
 from .settings import SettingsDialog
 from .theme import DARK_QSS, STATE_COLORS, make_app_icon
 
-# Spoken before a risky step. It must not hold a word that means yes: the microphone is on and may catch an echo of it.
-ASK = "Should I do that?"
+SAME_STOP_S = 4.0  # both listeners hear the same "stop", one a little later
 HOLD_REPLY_S = 8.0  # a reply waits this long for the user to finish talking
 
 
@@ -69,10 +78,13 @@ class _QtSignalBridge(QtCore.QObject):
     transcript_ready = QtCore.pyqtSignal(str, float)
     system_notice = QtCore.pyqtSignal(str)
     ptt_pressed = QtCore.pyqtSignal()
-    voice_heard = QtCore.pyqtSignal(str, float, bool)
+    voice_heard = QtCore.pyqtSignal(str, float, bool, float)
     stop_heard = QtCore.pyqtSignal()
     voice_timeout = QtCore.pyqtSignal(str)
     ptt_released = QtCore.pyqtSignal()
+    update_found = QtCore.pyqtSignal(str)
+    update_progress = QtCore.pyqtSignal(str)
+    update_finished = QtCore.pyqtSignal(str)
 
 
 class SkydiveDesktopApp:
@@ -119,6 +131,8 @@ class SkydiveDesktopApp:
         self._quitting = False
         self.voice = VoiceRouter()
         self.listener: HandsFreeListener | None = None
+        self._task_text = ""
+        self._stop_spotted_at = float("-inf")
         self._one_shot = False  # Talk was clicked while hands-free is off: listen for one request
         self._next_voice_task = ""
         self._voice_task = False  # the running task was spoken hands-free, so follow-ups are welcome
@@ -177,9 +191,23 @@ class SkydiveDesktopApp:
         self.bridge.system_notice.connect(self.main_window.show_system_notice)
         self.bridge.ptt_pressed.connect(self._start_listening)
         self.bridge.voice_heard.connect(self._ui_voice_heard)
-        self.bridge.stop_heard.connect(self._voice_stop)
+        self.bridge.stop_heard.connect(self._ui_stop_spotted)
         self.bridge.voice_timeout.connect(self._ui_voice_timeout)
         self.bridge.ptt_released.connect(self._finish_listening)
+        self.bridge.update_found.connect(self._ui_update_found)
+        self.bridge.update_progress.connect(lambda text: self.main_window.show_update(text, busy=True))
+        self.bridge.update_finished.connect(self._ui_update_finished)
+        self.main_window.btn_update.clicked.connect(self.install_update)
+        self.main_window.btn_update_later.clicked.connect(self._postpone_update)
+        self.main_window.btn_update_notes.clicked.connect(
+            lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl(updater.release_page(self._new_version)))
+        )
+
+        self._new_version = ""  # a release that can be installed
+        self._updating = False
+        self._update_told = False
+        self._update_timer = QtCore.QTimer()
+        self._update_timer.timeout.connect(self._look_for_update)
 
         # Pre-warm local offline speech models in background so first voice turn & reply are snappy!
         from ..audio.stt import preload_stt
@@ -215,6 +243,8 @@ class SkydiveDesktopApp:
         if not fake:
             self.monitor.start()
             self._apply_hands_free()
+            self._update_timer.start(3600_000)  # daily_check() itself goes online once a day
+            QtCore.QTimer.singleShot(5000, self._look_for_update)
 
     def _build_tray_menu(self) -> None:
         stop_hint = stop_shortcut()
@@ -237,6 +267,9 @@ class SkydiveDesktopApp:
         act_set = menu.addAction("Settings…")
         act_set.triggered.connect(self.open_settings)
         menu.addSeparator()
+        self.act_update = menu.addAction("Update Skydive…")
+        self.act_update.triggered.connect(self.install_update)
+        self.act_update.setVisible(False)
         act_quit = menu.addAction("Quit")
         act_quit.triggered.connect(self.quit)
         self.tray.setContextMenu(menu)
@@ -371,7 +404,9 @@ class SkydiveDesktopApp:
             if seq != self._line_seq or self._quitting or not still():
                 return  # something newer is to be said, or the user has moved on
             lst = self.listener
-            talking = lst is not None and bool(getattr(lst, "speaking", False) or getattr(lst, "pending", 0))
+            talking = lst is not None and bool(
+                getattr(lst, "speaking", False) or getattr(lst, "pending", 0) or self.voice.mid_request
+            )
             if talking and time.monotonic() < give_up:
                 QtCore.QTimer.singleShot(100, attempt)
             elif force or not talking:
@@ -479,6 +514,7 @@ class SkydiveDesktopApp:
             self.main_window.on_finished(False, "Cancelled: privacy disclosure not accepted.", "")
             return False
         self._task_begins()
+        self._task_text = text
         self._current_mode = mode
         self.popover.set_running(True)
         self.main_window.set_running(True)
@@ -590,7 +626,6 @@ class SkydiveDesktopApp:
             and not self._chatting
             and self.config.hands_free
             and self.config.follow_up_seconds > 0
-            and not self.agent.killswitch.stopped
         )
 
     def _stop_listener(self) -> None:
@@ -635,18 +670,22 @@ class SkydiveDesktopApp:
         if self._one_shot:
             self._stop_listener()
 
-    def _ui_voice_heard(self, text: str, stt_ms: float, continues: bool = False) -> None:
+    def _ui_voice_heard(self, text: str, stt_ms: float, continues: bool = False, loudness: float = 0.0) -> None:
         if self.listener is None:
             return
+        if is_stop(text) and not self._running and time.monotonic() - self._stop_spotted_at < SAME_STOP_S:
+            self._note_voice("same-stop", text, stt_ms)
+            return  # it has ended the task already; a second one would end the conversation too
         action, said = self.voice.route(
             text,
             busy=self._running,
             confirming=self.confirm_pill.waiting,
             continues=continues,
             take_next=self._takes_next(),
+            loudness=loudness,
         )
         self._note_voice(action, text, stt_ms)
-        if action == "ignore":
+        if action in {"ignore", "quiet"}:
             return  # not for Skydive: dropped, never logged
         if not self._one_shot and screen_locked():
             self.voice.disarm()
@@ -696,6 +735,10 @@ class SkydiveDesktopApp:
         except OSError:
             pass
 
+    def _ui_stop_spotted(self) -> None:
+        self._stop_spotted_at = time.monotonic()
+        self._voice_stop()
+
     def _voice_stop(self) -> None:
         """Said "stop": silence at once, and the running task ends."""
         spoken_task = self._voice_task
@@ -706,6 +749,9 @@ class SkydiveDesktopApp:
 
     def _voice_command(self, text: str, stt_ms: float) -> None:
         self.popover.add_log(f"Voice ({stt_ms:.0f} ms): “{text}”")
+        if self._running and not self.agent.killswitch.stopped and repeats_request(text, self._task_text):
+            self._ui_state(CompanionState.WORKING, "Already on it…")
+            return
         if self._running:
             # Starts when the current task ends; a second sentence belongs to it as well
             self._next_voice_task = f"{self._next_voice_task.rstrip(' .')}. {text}" if self._next_voice_task else text
@@ -865,7 +911,7 @@ class SkydiveDesktopApp:
         follow = hands_free and was_voice and self.config.follow_up_seconds > 0
         if follow:
             self.voice.follow(self.config.follow_up_seconds)
-        if hands_free and reply.endswith("?"):
+        if hands_free and asks_user(reply):
             self.voice.arm()  # Skydive asked something: the answer needs no wake phrase
             self._show_armed("Listening for your answer…")
         elif follow:
@@ -922,6 +968,76 @@ class SkydiveDesktopApp:
         else:
             self.show_main_window()
         return exec_app(self.qt_app)
+
+    # ---- New versions ----
+    def _look_for_update(self) -> None:
+        if not self.config.check_updates or self._updating or self._quitting:
+            return
+
+        def check() -> None:
+            if version := updater.daily_check():
+                self.bridge.update_found.emit(version)
+
+        threading.Thread(target=check, name="skydive-update-check", daemon=True).start()
+
+    def _ui_update_found(self, version: str) -> None:
+        if self._updating:
+            return
+        self._new_version = version
+        self.act_update.setText(f"Update to {version}…")
+        self.act_update.setVisible(True)
+        if updater.is_postponed(version):
+            return
+        self.main_window.show_update(f"Version {version} is available.")
+        if not self._update_told and not self.main_window.isVisible():
+            self._update_told = True
+            self.tray.showMessage("Skydive Ubuntu", f"Version {version} is available. Update it from this icon's menu.")
+
+    def _postpone_update(self) -> None:
+        updater.postpone(self._new_version)
+        self.main_window.update_bar.setVisible(False)
+
+    def install_update(self) -> None:
+        """One click: download, check, ask for the password, install and start again."""
+        if self._updating or not self._new_version:
+            return
+        if not self.main_window.isVisible():
+            self.show_main_window()  # the progress is shown there
+        if self._running:
+            self.main_window.show_update("Skydive is busy. Stop the task or let it finish, then update.")
+            return
+        self._updating = True
+        version = self._new_version
+        self.main_window.show_update(f"Updating to {version}…", busy=True)
+
+        def work() -> None:
+            error = ""
+            try:
+                updater.install(version, self.bridge.update_progress.emit)
+            except updater.UpdateError as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = f"The update failed: {exc}"
+            self.bridge.update_finished.emit(error)
+
+        threading.Thread(target=work, name="skydive-update", daemon=True).start()
+
+    def _ui_update_finished(self, error: str) -> None:
+        self._updating = False
+        if error:
+            self.main_window.show_update(error)
+            return
+        self.main_window.show_update("Updated. Starting again…", busy=True)
+        self._restart_when_idle()
+
+    def _restart_when_idle(self) -> None:
+        if self._quitting:
+            return
+        if self._running:  # a request came in during the update: it is not cut off
+            QtCore.QTimer.singleShot(1000, self._restart_when_idle)
+            return
+        updater.restart(*(["--compact"] if self.compact else []))
+        self.quit()
 
     def quit(self) -> None:
         if self._quitting:

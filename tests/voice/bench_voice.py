@@ -161,24 +161,25 @@ class Room:
 closed_at: list[float] = []  # when each utterance of the last clip was taken as finished, in seconds
 
 
-def utterances(pcm: bytes, detector: Segmenter) -> list[tuple[bytes, bool]]:
+def utterances(pcm: bytes, detector: Segmenter) -> list[tuple[bytes, bool, float]]:
     detector.reset()
     closed_at.clear()
     pcm += b"\0" * (-len(pcm) % FRAME_BYTES)
     out = []
     for i in range(0, len(pcm), FRAME_BYTES):
         if u := detector.feed(pcm[i : i + FRAME_BYTES]):
-            out.append((u, detector.continued))
+            out.append((u, detector.continued, detector.loudness))
             closed_at.append((i + FRAME_BYTES) / 32000)
     return out
 
 
 def hear(pcm: bytes, detector: Segmenter, stt, *, busy: bool = False, working: bool = False) -> tuple[list[tuple[str, str]], list[str]]:
     router, acts, texts = VoiceRouter(), [], []
-    for u, continues in utterances(pcm, detector):
+    for u, continues, loudness in utterances(pcm, detector):
         if text := stt(u, RATE):
             texts.append(text)
-            acts.append(router.route(text, busy=busy or (working and any(a == "command" for a, _ in acts)), continues=continues))
+            now_busy = busy or (working and any(a == "command" for a, _ in acts))
+            acts.append(router.route(text, busy=now_busy, continues=continues, loudness=loudness))
     if router.armed and (held := router._held):
         acts.append(("command", held))
     return acts, texts

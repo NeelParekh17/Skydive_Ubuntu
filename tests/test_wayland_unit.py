@@ -106,7 +106,7 @@ def test_wayland_window_origin_and_agent_desktop_shift(monkeypatch):
     assert atspi_mod.window_origin_wayland(999, "Missing") is None
 
     monkeypatch.setattr(ad_mod, "is_wayland", lambda: True)
-    monkeypatch.setattr(ad_mod, "window_origin_wayland", lambda pid, title="": (80, 170) if pid == 42 else None)
+    monkeypatch.setattr(ad_mod, "window_origin_wayland", lambda pid, title="", size=(0, 0): (80, 170) if pid == 42 else None)
 
     bridge = ad_mod.AgentDesktopBridge(fake=False)
     bridge.binary = "/usr/bin/agent-desktop"

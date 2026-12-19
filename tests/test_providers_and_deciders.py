@@ -53,6 +53,8 @@ def test_provider_payload_builders():
     an = anthropic_payload("claude-sonnet-4-5", msgs, [frame], 500)
     assert an["system"] == "Sys"
     assert an["messages"][0]["content"][0]["type"] == "image"
+    assert "thinking" not in an
+    assert anthropic_payload("claude-haiku-5-5", msgs, [], 500)["thinking"] == {"type": "disabled"}
 
     gm = gemini_payload(msgs, [frame], 500, default_thinking("gemini-2.5-flash"))
     assert gm["systemInstruction"]["parts"][0]["text"] == "Sys"

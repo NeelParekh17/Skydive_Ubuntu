@@ -6,7 +6,7 @@ from typing import Callable
 
 from ..config import MODEL_PRESETS, Config, split_spec
 from ..consent import format_disclosure, record_consent
-from ..secrets import keyring_set
+from ..secrets import KEYLESS_VENDORS, VENDOR_KEY_ENVS, keyring_set
 from ..ubuntu.env import collect_diagnostics
 from .qt_compat import EchoPassword, QtWidgets
 from .theme import DARK_QSS
@@ -96,8 +96,12 @@ class OnboardingWizard(QtWidgets.QDialog):
         lay.addWidget(t)
 
         self.cmb_model = QtWidgets.QComboBox()
+        if self.config.provider not in [p["spec"] for p in MODEL_PRESETS]:
+            self.cmb_model.addItem(self.config.provider, self.config.provider)
         for p in MODEL_PRESETS:
             self.cmb_model.addItem(f"{p['label']} — {p['note']}", p["spec"])
+        # What is shown must be what is used, also if the user changes nothing
+        self.cmb_model.setCurrentIndex(self.cmb_model.findData(self.config.provider))
         lay.addWidget(self.cmb_model)
 
         self.txt_custom = QtWidgets.QLineEdit(self.config.provider)
@@ -182,11 +186,22 @@ class OnboardingWizard(QtWidgets.QDialog):
         idx = self.stack.currentIndex()
         if idx == 1:
             spec = self.txt_custom.text().strip() or "fake:demo"
-            self.config.provider = spec
+            vendor, _ = split_spec(spec)
             key = self.txt_key.text().strip()
-            if key:
-                vendor, _ = split_spec(spec)
-                keyring_set(vendor, key)
+            if key and vendor in VENDOR_KEY_ENVS and not keyring_set(vendor, key):
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Key not saved",
+                    "Could not access an unlocked GNOME Keyring. Unlock it and try again, or leave the key field "
+                    "empty and put the key in ~/.config/skydive/.env.",
+                )
+                return
+            if not key and vendor not in KEYLESS_VENDORS and not self.config.api_key(vendor):
+                QtWidgets.QMessageBox.information(
+                    self, "API key needed", f"{spec} needs an API key. Enter one, or pick a model that needs none."
+                )
+                return
+            self.config.provider = spec
             svcs = self.config.hosted_services()
             if svcs:
                 self.txt_disclosure.setPlainText(format_disclosure(svcs))

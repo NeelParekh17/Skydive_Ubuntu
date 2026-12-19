@@ -75,7 +75,7 @@ class ModelBrowserDialog(QtWidgets.QDialog):
         # Custom spec input + Ping test
         crow = QtWidgets.QHBoxLayout()
         self.txt_spec = QtWidgets.QLineEdit(config.provider)
-        self.txt_spec.setPlaceholderText("vendor:model (e.g. gemini:gemini-3.5-flash-lite, anthropic:claude-haiku-5.5)")
+        self.txt_spec.setPlaceholderText("vendor:model (e.g. gemini:gemini-3.5-flash-lite, anthropic:claude-haiku-5-5)")
         crow.addWidget(self.txt_spec, 1)
         self.btn_ping = QtWidgets.QPushButton("Test / Ping")
         self.btn_ping.clicked.connect(self._ping_current)
@@ -172,6 +172,8 @@ class ModelBrowserDialog(QtWidgets.QDialog):
 
             try:
                 reply, ms = asyncio.run(_ping())
+                if not reply:
+                    raise RuntimeError(f"{spec} sent an empty reply")
                 self._sig.ping_done.emit(True, f"✓ Connected to {spec} ({ms:.0f} ms): {reply[:50]!r}")
             except Exception as exc:
                 self._sig.ping_done.emit(False, f"✕ {exc}")

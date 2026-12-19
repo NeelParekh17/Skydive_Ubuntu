@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Sequence
 from ..commands import PIXELS
 from ..types import Frame, Message
 from ._http import sse_json
-from .base import ProviderError, StreamTiming
+from .base import THINKING_HEADROOM, ProviderError, StreamTiming, thinks_by_default
 
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -37,6 +37,11 @@ def build_payload(
     }
     if system:
         payload["system"] = system
+    if model.startswith("claude-haiku-5-5"):
+        payload["thinking"] = {"type": "disabled"}  # on by default, and it would use up the small max_tokens
+    elif thinks_by_default(model):
+        payload["output_config"] = {"effort": "low"}
+        payload["max_tokens"] = max_tokens + THINKING_HEADROOM
     return payload
 
 
@@ -89,8 +94,11 @@ class AnthropicProvider:
             elif kind == "message_delta":
                 usage = ev.get("usage") or {}
                 self.timing.output_tokens = usage.get("output_tokens")
-                if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
+                stop = (ev.get("delta") or {}).get("stop_reason")
+                if stop == "max_tokens":
                     self.timing.truncated = True
+                elif stop == "refusal":
+                    raise ProviderError(f"{self.model} declined this request. Rephrase it, or pick another model.")
             elif kind == "error":
                 err = ev.get("error") or {}
                 raise ProviderError(f"Anthropic error: {err.get('message') or err.get('type') or 'unknown'}")

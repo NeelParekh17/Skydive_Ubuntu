@@ -117,3 +117,16 @@ def test_bare_keys_and_dictated_symbols():
     assert match_instant("type slash exit over this Claude Chat") is None  # not literal text: for the planner
     assert match_instant("type hello in this box") is None
     assert match_instant("type hello world").text == "hello world"
+
+
+@pytest.mark.parametrize("text", ["Open the chat of Utkarsh.", "open Somya's chat", "open the first video", "open the last mail"])
+def test_things_inside_an_app_are_not_looked_up_as_apps(text):
+    from skydive.brain.loop import can_skip_screen
+
+    assert match_instant(text) is None
+    assert not can_skip_screen(text)
+
+
+@pytest.mark.parametrize("text", ["open Google Chat", "open Mail", "open Videos", 'open "Last Light"'])
+def test_apps_and_folders_with_such_names_still_open(text):
+    assert match_instant(text).kind == "open"

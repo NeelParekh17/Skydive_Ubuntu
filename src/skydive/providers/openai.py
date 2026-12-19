@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Sequence
 from ..commands import PIXELS
 from ..types import Frame, Message
 from ._http import sse_json
-from .base import ProviderError, StreamTiming
+from .base import THINKING_HEADROOM, ProviderError, StreamTiming, thinks_by_default
 
 
 def build_responses_payload(
@@ -22,13 +22,22 @@ def build_responses_payload(
         for f in images:
             parts.append({"type": "input_image", "image_url": f.data_url()})
         items[-1]["content"] = parts
-    return {
+    payload: dict[str, Any] = {
         "model": model,
         "input": items,
         "stream": True,
         "store": False,
         "max_output_tokens": max_tokens,
     }
+    if thinks_by_default(model):
+        payload["reasoning"] = {"effort": "low"}
+        payload["max_output_tokens"] = max_tokens + THINKING_HEADROOM
+    return payload
+
+
+def _hit_limit(ev: dict[str, Any]) -> bool:
+    details = (ev.get("response") or {}).get("incomplete_details") or {}
+    return details.get("reason") == "max_output_tokens"
 
 
 class OpenAIProvider:
@@ -70,7 +79,8 @@ class OpenAIProvider:
                 if isinstance(delta, str) and delta:
                     self.timing.mark_token()
                     yield delta
-            elif kind == "response.completed":
+            elif kind == "response.completed" or (kind == "response.incomplete" and _hit_limit(ev)):
+                self.timing.truncated = kind == "response.incomplete"  # what has arrived still counts
                 usage = (ev.get("response") or {}).get("usage") or {}
                 self.timing.input_tokens = usage.get("input_tokens")
                 self.timing.output_tokens = usage.get("output_tokens")

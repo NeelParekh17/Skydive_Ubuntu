@@ -13,6 +13,7 @@ MAX_REASON_CHARS = 60
 _PRIVATE = re.compile(r"\b(?:pass(?:word|code|phrase)s?|pin|otp|one[- ]time|2fa|cvv|tokens?|secrets?|api keys?|verification code)\b", re.I)
 _URL = re.compile(r"\b(?:https?://)(?:www\.)?([^\s/?#:]+)\S*", re.I)
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]*\w")
+_LIST_ITEM = re.compile(r"(?:[-*•]|\d+[.)])\s")
 _PATH = re.compile(r"(?<![\w/])(?:~|\.{1,2}|[\w.-]*[\d_-][\w.-]*)?(?:/[\w.-]+)+/?")
 
 
@@ -51,6 +52,12 @@ def _clip(text: str, limit: int = MAX_CHARS) -> str:
     return cut.rstrip(" ,;:") + "."
 
 
+def asks_user(text: str) -> bool:
+    """True if this ends in a question to the user, and not in a list whose last item is one (a quoted message)."""
+    last = text.strip().rsplit("\n", 1)[-1].strip()
+    return last.endswith("?") and not _LIST_ITEM.match(last)
+
+
 def spoken_result(
     ok: bool,
     summary: str,
@@ -76,7 +83,7 @@ def spoken_result(
         return f"Failed: {reason}" if reason else "Failed."
 
     full = answer.strip() or summary.strip()
-    is_reply = bool(answer.strip() or said.strip()) or full.endswith("?")
+    is_reply = bool(answer.strip() or said.strip()) or asks_user(full)
     if is_reply and not by_voice:
         return ""  # typed question: the answer is being read on screen
     if not is_reply and seconds < QUICK_TASK_S:
@@ -84,7 +91,7 @@ def spoken_result(
     if _PRIVATE.search(f"{said} {full}"):
         return "Done. See the screen."
     sentences = _sentences(speakable(full))
-    if full.endswith("?") and sentences:
+    if asks_user(full) and sentences:
         return _clip(sentences[-1])
     if said.strip():
         return _clip((_sentences(speakable(said)) or [""])[0])

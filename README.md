@@ -6,6 +6,12 @@
 
 **Talk to your Ubuntu desktop and it does the work.** Skydive Ubuntu is a free, open-source alternative to OpenAI Skydive for Ubuntu Linux. It works on GNOME Wayland and X11, with any model, including local ones.
 
+[![Watch the demo: Skydive Ubuntu controlling an Ubuntu desktop by voice](docs/media/voice-demo.jpg)](docs/media/voice-demo.mp4)
+
+**[▶ Watch the demo](docs/media/voice-demo.mp4)** (6 minutes, with sound). By voice, Skydive sends WhatsApp messages, writes and sends an email, makes a thumbnail in Canva and puts it on a YouTube video, then has Claude Code build a small website and tests it.
+
+*Waiting time is sped up (labelled on screen), and two waits for AI output are cut. Other chats, older messages and the email inbox are blurred.*
+
 **Install on Ubuntu 24.04:** download the `.deb` from the [latest release](https://github.com/NeelParekh17/Skydive_Ubuntu/releases/latest), then run this in that folder ([other ways to install](#quick-start)):
 
 ```bash
@@ -27,6 +33,7 @@ Inspired by [Freefall](https://github.com/walidboulanouar/freefall) (MIT — see
 - [What Makes It Different](#what-makes-it-different)
 - [Quick Start](#quick-start)
   - [Install](#1-install-x11-or-gnome-wayland-cpu-or-nvidia-gpu)
+  - [Updating](#updating)
   - [Verify & Launch](#2-verify--launch)
 - [Works With Any Model](#works-with-any-model-vendormodel)
 - [Core Capabilities](#core-capabilities)
@@ -88,6 +95,14 @@ Optional one-command extras:
 - **Ubuntu `.deb` package**: `./scripts/build-deb.sh && sudo apt install ./dist/skydive-ubuntu_*.deb`
 
 Full fresh-machine instructions, model inventory, and troubleshooting live in [docs/setup.md](docs/setup.md) and [docs/wayland.md](docs/wayland.md).
+
+### Updating
+
+Skydive looks for a new version once a day and shows **"Version … is available"**. Click **Update now** and enter your password; it checks the download, installs it and starts again. `skydive update` does the same in a terminal. Settings, chats and workflows are kept.
+
+The daily check only asks GitHub for the latest version number and sends nothing about you or your computer (GitHub sees your IP address, as any website does). Turn it off in **Settings**, or with `check_updates = false`.
+
+Versions 0.2.1 and older cannot do this yet: install the new `.deb` once as above, or run the bootstrapper or `git pull` and `./scripts/install.sh` again.
 
 ### 2. Verify & Launch
 
@@ -183,6 +198,7 @@ skydive workflows {list|show|remove|clear|export|import}
 skydive key {list|set|delete} [vendor]
 skydive notes {list|add|remove|clear} [App] [Note]
 skydive replay [path]
+skydive update [--check]                          # Install the latest release
 skydive install-desktop [--desktop] [--autostart]
 ```
 

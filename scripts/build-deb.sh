@@ -74,7 +74,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: Skydive Ubuntu Contributors <https://github.com/NeelParekh17/Skydive_Ubuntu>
 Depends: python3 (>= 3.11), python3-venv, python3-gi, gir1.2-atspi-2.0, at-spi2-core, pulseaudio-utils, xdg-utils, zenity, gnome-keyring, libsecret-1-0
-Recommends: xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, xdg-desktop-portal-gnome, speech-dispatcher, espeak-ng, gnome-shell-extension-appindicator
+Recommends: pkexec, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, xdg-desktop-portal-gnome, speech-dispatcher, espeak-ng, gnome-shell-extension-appindicator
 Description: Open-source voice and screen computer-use agent for Ubuntu Linux
  Model-agnostic desktop AI companion and computer-use agent built natively for
  Ubuntu Linux (X11 and GNOME Wayland) with AT-SPI2 Background mode, click-through
@@ -87,11 +87,17 @@ cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 set -euo pipefail
 APP="/opt/skydive-ubuntu"
 echo "Setting up the Skydive Ubuntu Python environment in $APP/.venv (downloads packages, may take a few minutes) ..."
+GPU=0  # `skydive setup gpu` was run in the version that is being replaced
+if [[ -x "$APP/.venv/bin/pip" ]] && "$APP/.venv/bin/pip" show onnxruntime-gpu >/dev/null 2>&1; then GPU=1; fi
 [[ -x "$APP/.venv/bin/python" ]] || python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/pip" install --quiet --upgrade pip
 "$APP/.venv/bin/pip" install --quiet "$APP[gui]"
 # An upgrade must replace the code of the version that was installed before
 "$APP/.venv/bin/pip" install --quiet --force-reinstall --no-deps "$APP"
+if [[ "$GPU" -eq 1 ]]; then
+  echo "Setting up voice on the graphics card again ..."
+  "$APP/.venv/bin/skydive" setup gpu || echo "That did not work; voice runs on the processor. Try: sudo skydive setup gpu"
+fi
 echo "Skydive Ubuntu installed. Run 'skydive doctor' or 'skydive gui' as your normal user."
 EOF
 cat > "$STAGE/DEBIAN/postrm" <<'EOF'

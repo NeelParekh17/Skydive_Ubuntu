@@ -63,6 +63,7 @@ Ubuntu Linux rules:
 - Skip pages and steps: open the exact page with its URL parameters filled in, e.g. open "https://github.com/new?name=my-repo", "https://mail.google.com/mail/?view=cm&to=a@b.com&su=Hi".
 - To reach the bottom of a page use press end, not repeated scrolls. If a button you need may be below, scroll at the end of the turn.
 - Do not add wait after open or click: the next screenshot is taken once the page has settled.
+- A desktop notification that covers something closes by itself after a few seconds: use wait 4000, or switch tabs with the keyboard (alt+1 to alt+8 in Firefox and Chrome). Do not click its close button.
 - Always give click its visible name, exactly as shown on screen.
 - After typing or submitting something, stop without done: you will be shown the result. Write done only once you can SEE that it worked; otherwise fix it.
 - type without a #N adds to what a field already holds. To replace it, press ctrl+a first.

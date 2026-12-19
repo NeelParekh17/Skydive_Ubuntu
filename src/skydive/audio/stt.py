@@ -115,6 +115,10 @@ VOCABULARY = (
 )  # fmt: skip
 # Quieter than this is an empty recording; Whisper invents words for silence
 MIN_SPEECH_RMS = 0.002
+# Whisper also invents whole sentences for noise ("go to the next video"), but is then far less sure of the words:
+# noise scores -1.6 and lower, speech -0.8 and higher
+MIN_LOGPROB = -1.0
+MAX_COMPRESSION = 2.4  # the same words over and over
 # What Whisper typically "hears" in background noise; none of these is a command
 _NOISE_PHRASES = re.compile(r"(?:thank you(?: very much| for watching)?|thanks for watching|you|bye)[.!]*", re.I)
 
@@ -277,18 +281,23 @@ class LocalFasterWhisperSTT:
         lang = self.language.split("-", 1)[0] if (self.language and self.language != "auto") else None
         if self.model_size.endswith(".en"):
             lang = "en"
-        segments, _info = model.transcribe(
-            audio,
-            language=lang,
-            beam_size=1,
-            vad_filter=False,
-            without_timestamps=True,
-            condition_on_previous_text=False,
-            hotwords=", ".join(VOCABULARY),
-        )
-        text = " ".join(
-            seg.text.strip() for seg in segments if seg.text and seg.text.strip() and seg.no_speech_prob < 0.8
-        ).strip()
+        # The vocabulary makes a very short word ("no") look unlikely, so doubtful words get a second look without it
+        for hotwords in (", ".join(VOCABULARY), None):
+            segments, _info = model.transcribe(
+                audio,
+                language=lang,
+                beam_size=1,
+                temperature=0.0,  # otherwise Whisper answers doubt with random guesses
+                vad_filter=False,
+                without_timestamps=True,
+                condition_on_previous_text=False,
+                hotwords=hotwords,
+            )
+            heard = [seg for seg in segments if seg.text and seg.text.strip() and seg.no_speech_prob < 0.8]
+            sure = [s for s in heard if s.avg_logprob >= MIN_LOGPROB and s.compression_ratio <= MAX_COMPRESSION]
+            if not heard or len(sure) == len(heard):
+                break
+        text = " ".join(seg.text.strip() for seg in sure).strip()
         return "" if _NOISE_PHRASES.fullmatch(text) else text
 
     def warm_sync(self) -> None:

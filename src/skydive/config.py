@@ -106,46 +106,16 @@ MODEL_PRESETS: list[dict[str, str]] = [
         "note": "Fast OpenAI model via OpenRouter",
     },
     {
-        "spec": "openrouter:qwen/qwen3.8-omni-flash",
-        "vendor": "openrouter",
-        "label": "OpenRouter (Qwen 3.8 Omni Flash)",
-        "note": "Fast open-weights multimodal vision",
-    },
-    {
-        "spec": "gemini:gemini-3.5-flash-lite",
-        "vendor": "gemini",
-        "label": "Google Gemini 3.5 Flash Lite",
-        "note": "Direct Gemini API, native 0-1000 grounding",
-    },
-    {
-        "spec": "anthropic:claude-haiku-5.5",
+        "spec": "anthropic:claude-haiku-5-5",
         "vendor": "anthropic",
-        "label": "Anthropic Claude Haiku 5.5",
+        "label": "Anthropic API key — Claude Haiku 5.5",
         "note": "Direct Anthropic Messages streaming API",
     },
     {
         "spec": "openai:gpt-6-luna",
         "vendor": "openai",
-        "label": "OpenAI GPT-6 Luna",
+        "label": "OpenAI API key — GPT-6 Luna",
         "note": "Direct OpenAI Responses streaming API",
-    },
-    {
-        "spec": "ollama:qwen3.5:9b",
-        "vendor": "ollama",
-        "label": "Ollama Local (Qwen 3.5 9B)",
-        "note": "100% local, private, no API key",
-    },
-    {
-        "spec": "lmstudio:qwen3.5-9b",
-        "vendor": "lmstudio",
-        "label": "LM Studio Local",
-        "note": "100% local on 127.0.0.1:1234",
-    },
-    {
-        "spec": "fake:demo",
-        "vendor": "fake",
-        "label": "Offline Demo (No API Key)",
-        "note": "Scripted dry-run preview, zero network",
     },
 ]
 
@@ -159,6 +129,16 @@ def split_spec(spec: str) -> tuple[str, str]:
         return s.lower(), ""
     vendor, _, model = s.partition(":")
     return vendor.strip().lower(), model.strip()
+
+
+_AGY = ("google-antigravity", "local `agy` CLI -> Google Antigravity", "default")
+_CODEX = ("openai-codex", "local `codex` CLI -> OpenAI", "default")
+_CLI_SERVICES: dict[str, tuple[str, str, str]] = {  # vendor -> (name, where it sends to, default model)
+    "agy": _AGY,
+    "antigravity": _AGY,
+    "chatgpt": _CODEX,
+    "codex": _CODEX,
+}
 
 
 def is_local_vendor(vendor: str) -> bool:
@@ -204,6 +184,7 @@ class Config:
     app_notes_enabled: bool = True
     brain_host: str = "127.0.0.1"
     brain_port: int = 8765
+    check_updates: bool = True  # ask GitHub once a day for the number of the latest release (see updater.py)
     onboarding_complete: bool = False
     base_urls: dict[str, str] = field(default_factory=dict)
     key_envs: dict[str, str] = field(default_factory=dict)
@@ -223,82 +204,24 @@ class Config:
     def hosted_services(self) -> list[dict[str, str]]:
         """Describe every external service data will be sent to under current config."""
         services: list[dict[str, str]] = []
-        p_vendor, p_model = split_spec(self.provider)
-        if p_vendor in ("agy", "antigravity"):
-            services.append(
-                {
-                    "role": "Planner",
-                    "vendor": "google-antigravity",
-                    "model": p_model or "default",
-                    "url": "local `agy` CLI -> Google Antigravity",
-                    "sends": "screen frames, your request, and visible app accessibility text",
-                }
-            )
-        elif p_vendor in ("chatgpt", "codex"):
-            services.append(
-                {
-                    "role": "Planner",
-                    "vendor": "openai-codex",
-                    "model": p_model or "default",
-                    "url": "local `codex` CLI -> OpenAI",
-                    "sends": "screen frames, your request, and visible app accessibility text",
-                }
-            )
-        elif not is_local_vendor(p_vendor):
-            services.append(
-                {
-                    "role": "Planner",
-                    "vendor": p_vendor,
-                    "model": p_model,
-                    "url": self.base_url(p_vendor),
-                    "sends": "screen frames, your request, and visible app accessibility text",
-                }
-            )
+
+        def add(role: str, spec: str, sends: str) -> None:
+            vendor, model = split_spec(spec)
+            if vendor in _CLI_SERVICES:  # a program on this computer, but it sends to its maker
+                name, url, default = _CLI_SERVICES[vendor]
+                services.append({"role": role, "vendor": name, "model": model or default, "url": url, "sends": sends})
+            elif not is_local_vendor(vendor):
+                services.append(
+                    {"role": role, "vendor": vendor, "model": model, "url": self.base_url(vendor), "sends": sends}
+                )
+
+        add("Planner", self.provider, "screen frames, your request, and visible app accessibility text")
         if self.grounder:
-            g_vendor, g_model = split_spec(self.grounder)
-            if g_vendor in ("agy", "antigravity"):
-                services.append(
-                    {
-                        "role": "Button finder",
-                        "vendor": "google-antigravity",
-                        "model": g_model or "default",
-                        "url": "local `agy` CLI -> Google Antigravity",
-                        "sends": "screen frames and the names of buttons to click",
-                    }
-                )
-            elif g_vendor in ("chatgpt", "codex"):
-                services.append(
-                    {
-                        "role": "Button finder",
-                        "vendor": "openai-codex",
-                        "model": g_model or "default",
-                        "url": "local `codex` CLI -> OpenAI",
-                        "sends": "screen frames and the names of buttons to click",
-                    }
-                )
-            elif not is_local_vendor(g_vendor):
-                services.append(
-                    {
-                        "role": "Button finder",
-                        "vendor": g_vendor,
-                        "model": g_model,
-                        "url": self.base_url(g_vendor),
-                        "sends": "screen frames and the names of buttons to click",
-                    }
-                )
+            add("Button finder", self.grounder, "screen frames and the names of buttons to click")
         d_vendor, d_rest = split_spec(self.decider)
-        if d_vendor == "structured" and d_rest:
-            d_vendor, d_rest = split_spec(d_rest)
-        if d_vendor not in ("local", "fake") and not is_local_vendor(d_vendor):
-            services.append(
-                {
-                    "role": "Decider",
-                    "vendor": d_vendor,
-                    "model": d_rest,
-                    "url": self.base_url(d_vendor),
-                    "sends": "action descriptions and frames for safety/completion checks",
-                }
-            )
+        decider = d_rest if d_vendor == "structured" and d_rest else self.decider
+        if split_spec(decider)[0] != "local":
+            add("Decider", decider, "action descriptions and frames for safety/completion checks")
         return services
 
     def to_toml(self) -> str:
@@ -360,7 +283,7 @@ class Config:
                 for vendor, default_spec in (
                     ("openrouter", "openrouter:google/gemini-3.5-flash-lite"),
                     ("gemini", "gemini:gemini-3.5-flash-lite"),
-                    ("anthropic", "anthropic:claude-haiku-5.5"),
+                    ("anthropic", "anthropic:claude-haiku-5-5"),
                     ("openai", "openai:gpt-6-luna"),
                     ("deepseek", "deepseek:deepseek-chat"),
                 ):

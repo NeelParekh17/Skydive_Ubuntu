@@ -244,3 +244,12 @@ def test_two_replies_never_read_the_voice_file_at_once(monkeypatch):
     for t in threads:
         t.join()
     assert len(most) == 4 and max(most) == 1
+
+
+def test_a_quoted_question_in_a_list_is_not_asked_aloud():
+    from skydive.audio.spoken import asks_user
+
+    chats = "Here are your chats:\n1. Viraj: Video\n2. H12: Why is the portal not working?"
+    assert not asks_user(chats)
+    assert spoken_result(True, "Showing the chats.", chats, by_voice=True).startswith("Here are your chats")
+    assert asks_user("1. Viraj\n2. Utkarsh\nWhich one should I open?")

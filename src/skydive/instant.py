@@ -50,6 +50,13 @@ _TASKY = re.compile(
     r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]",
     re.I,
 )
+# Things inside an app ("open the chat of Anna", "open the first video"), not apps or folders
+_INSIDE_APP = re.compile(
+    r"^(?:chats?|conversation|messages?|threads?|posts?|links?|videos?|e?mails?|profile|page|comments?)\s+of\b"
+    r"|^(?:first|second|third|last|latest|newest|next|previous|same|other)\b"
+    r"|(?<!google)\s(?:chat|conversation|thread|post|link|comment|result|notification)$",
+    re.I,
+)
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|"
     r"\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
@@ -346,7 +353,7 @@ def match_instant(
         cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I)
         # "folder" stays: it tells `open_target` what kind of thing is meant
         cleaned = re.sub(r"\s+(?:app|application)$", "", cleaned, flags=re.I)
-        if cleaned and len(cleaned) <= 64 and not _TASKY.search(cleaned):
+        if cleaned and len(cleaned) <= 64 and not _TASKY.search(cleaned) and not (quoted is None and _INSIDE_APP.search(cleaned)):
             return Intent("open", text=cleaned)
         return None
 

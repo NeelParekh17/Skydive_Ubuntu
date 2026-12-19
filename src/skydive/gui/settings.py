@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..audio.tts import DEFAULT_KOKORO_VOICE, KOKORO_VOICE_PRESETS, LocalSpeaker
 from ..config import MODEL_PRESETS, Config, split_spec
-from ..secrets import SUDO_KEY, keyring_delete, keyring_get, keyring_set, list_available_keys
+from ..secrets import SUDO_KEY, key_vendor, keyring_delete, keyring_get, keyring_set, list_available_keys
 from ..ubuntu.shell import sudo_password_works
 from ..ubuntu.apps import list_running_windows
 from ..ubuntu.env import collect_diagnostics
@@ -274,6 +274,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_record_frames.setChecked(bool(self.config.record_frames))
         lay.addWidget(self.chk_record_frames)
 
+        self.chk_updates = QtWidgets.QCheckBox("Check for new versions once a day (asks GitHub; sends nothing about you)")
+        self.chk_updates.setChecked(bool(self.config.check_updates))
+        lay.addWidget(self.chk_updates)
+
         # Compact system check button
         btn_diag = QtWidgets.QPushButton("System Diagnostics…")
         btn_diag.clicked.connect(self._show_diagnostics)
@@ -306,7 +310,7 @@ class SettingsDialog(QtWidgets.QDialog):
         if spec:
             self.txt_provider.setText(spec)
             vendor, _ = split_spec(spec)
-            vidx = self.cmb_key_vendor.findData(vendor)
+            vidx = self.cmb_key_vendor.findData(key_vendor(vendor))
             if vidx >= 0:
                 self.cmb_key_vendor.setCurrentIndex(vidx)
 
@@ -329,21 +333,23 @@ class SettingsDialog(QtWidgets.QDialog):
             parts = [f"{v} ({src})" for v, src in sorted(avail.items())]
             self.lbl_keys_summary.setText("Available: " + ", ".join(parts))
 
-    def _store_key(self) -> None:
+    def _store_key(self) -> bool:
+        """Save the typed key. False if there is one and it could not be saved."""
         vendor = str(self.cmb_key_vendor.currentData())
         val = self.txt_api_key.text().strip()
         if not val:
-            return
+            return True
         if keyring_set(vendor, val):
             self.txt_api_key.clear()
             self._refresh_keys_summary()
             QtWidgets.QMessageBox.information(self, "Saved", f"Saved {vendor} key in GNOME Keyring.")
-        else:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Keyring unavailable",
-                "Could not access unlocked GNOME Keyring. Export the key in ~/.config/skydive/.env.",
-            )
+            return True
+        QtWidgets.QMessageBox.warning(
+            self,
+            "Keyring unavailable",
+            "Could not access unlocked GNOME Keyring. Export the key in ~/.config/skydive/.env.",
+        )
+        return False
 
     def _delete_key(self) -> None:
         vendor = str(self.cmb_key_vendor.currentData())
@@ -434,6 +440,8 @@ class SettingsDialog(QtWidgets.QDialog):
     def _save(self) -> None:
         if self._preview_speaker is not None:
             self._preview_speaker.stop()
+        if not self._store_key():  # typed, but its own Save button was not pressed
+            return
         spec = self.txt_provider.text().strip() or str(self.cmb_model.currentData() or "").strip() or "fake:demo"
         self.config.provider = spec
         mode_key = str(self.cmb_mode.currentData() or self.config.default_mode)
@@ -460,5 +468,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.config.browser_bridge = bool(self.chk_browser_bridge.isChecked())
         self.config.grounder = self.txt_grounder.text().strip()
         self.config.record_frames = bool(self.chk_record_frames.isChecked())
+        self.config.check_updates = bool(self.chk_updates.isChecked())
         self.config.save()
         self.accept()

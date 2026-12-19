@@ -24,6 +24,15 @@ VENDOR_KEY_ENVS: dict[str, str] = {
     "vllm": "VLLM_API_KEY",
 }
 
+_KEY_ALIASES = {"claude": "anthropic", "google": "gemini"}
+
+
+def key_vendor(vendor: str) -> str:
+    """The name a vendor's key is saved under: `claude:` and `anthropic:` share one key."""
+    v = vendor.lower().strip()
+    return _KEY_ALIASES.get(v, v)
+
+
 KEYLESS_VENDORS = frozenset(
     {
         "fake",
@@ -138,7 +147,7 @@ def keyring_set(vendor: str, api_key: str) -> bool:
     if coll is None:
         return False
     try:
-        attrs = {"application": KEYRING_SERVICE, "vendor": vendor}
+        attrs = {"application": KEYRING_SERVICE, "vendor": key_vendor(vendor)}
         for old in coll.search_items(attrs):
             old.delete()
         if api_key.strip():
@@ -159,7 +168,7 @@ def keyring_delete(vendor: str) -> bool:
     if coll is None:
         return False
     try:
-        for item in coll.search_items({"application": KEYRING_SERVICE, "vendor": vendor}):
+        for item in coll.search_items({"application": KEYRING_SERVICE, "vendor": key_vendor(vendor)}):
             item.delete()
         return True
     except Exception:
@@ -175,9 +184,7 @@ def resolve_api_key(vendor: str, custom_key_envs: dict[str, str] | None = None) 
         if val:
             register_secret_for_redaction(val)
             return val
-    # Alias canonicalization for keyring lookup
-    canonical = {"claude": "anthropic", "google": "gemini"}.get(v, v)
-    val = keyring_get(canonical)
+    val = keyring_get(key_vendor(v))
     if val:
         return val
     return None

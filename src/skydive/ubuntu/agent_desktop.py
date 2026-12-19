@@ -39,7 +39,7 @@ _LABELABLE_ROLES = frozenset(
 _CONTAINER_ROLES = frozenset(
     {"window", "frame", "dialog", "alert", "sheet", "group", "panel", "toolbar", "tabpanel", "tab", "scrollarea"}
 )
-_TOGGLE_ROLES = frozenset({"checkbox", "radiobutton", "switch", "togglebutton"})
+TOGGLE_ROLES = frozenset({"checkbox", "radiobutton", "switch", "togglebutton"})
 _OLD_UBUNTU = frozenset({"bionic", "focal", "jammy", "kinetic", "lunar", "mantic"})
 _TRIVIAL_LABEL = re.compile(r"^[\d:.,/%+\-\s]+$")
 
@@ -340,7 +340,7 @@ class AgentDesktopBridge:
                     checked: bool | None = None
                     if "checked" in states:
                         checked = True
-                    elif role in _TOGGLE_ROLES:
+                    elif role in TOGGLE_ROLES:
                         checked = False
                     expanded: bool | None = None
                     if "expanded" in states:
@@ -420,7 +420,7 @@ class AgentDesktopBridge:
         _walk(tree)
         if is_wayland():
             # Apps report positions inside their own window. Without a known window, none is better than a wrong one
-            origin = window_origin_wayland(target_pid, resolved_title)
+            origin = window_origin_wayland(target_pid, resolved_title, _parse_bounds(tree.get("bounds"))[2:])
             for el in elements.values():
                 if origin is None or el.width <= 0:
                     el.x = el.y = el.width = el.height = 0

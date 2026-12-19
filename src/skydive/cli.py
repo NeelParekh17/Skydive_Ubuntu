@@ -20,7 +20,7 @@ from .config import MODEL_PRESETS, Config, data_dir, runs_dir, split_spec
 from .consent import format_disclosure, record_consent, unaccepted_services
 from .notes import AppNotesStore
 from .providers import VENDORS, discover_ollama_models, get_provider
-from .secrets import keyring_delete, keyring_set, list_available_keys
+from .secrets import VENDOR_KEY_ENVS, keyring_delete, keyring_set, list_available_keys
 from .server.ws import BrainWebSocketServer
 from .telemetry import format_replay_table, load_run
 from .types import Message, Mode
@@ -594,6 +594,10 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 def _cmd_key(args: argparse.Namespace) -> int:
     action = args.key_action
+    if args.vendor and args.vendor.lower() not in VENDOR_KEY_ENVS:
+        known = ", ".join(v for v in VENDOR_KEY_ENVS if v not in ("claude", "google"))
+        print(f"Unknown vendor {args.vendor!r}. Keys can be saved for: {known}", file=sys.stderr)
+        return 2
     if action == "list":
         keys = list_available_keys()
         if not keys:
@@ -622,6 +626,25 @@ def _cmd_key(args: argparse.Namespace) -> int:
         keyring_delete(args.vendor.lower())
         print(f"Deleted {args.vendor} key from GNOME Keyring (if present).")
         return 0
+    return 0
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    from . import updater
+
+    try:
+        version = updater.latest_version()
+        if not updater.is_newer(version):
+            print(f"Skydive {__version__} is the latest version.")
+            return 0
+        print(f"Version {version} is available (you have {__version__}): {updater.release_page(version)}")
+        if args.check:
+            return 0
+        updater.install(version, lambda text: print(text, flush=True))
+    except updater.UpdateError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"Updated to {version}. Restart Skydive if it is open.")
     return 0
 
 
@@ -805,6 +828,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("key_action", choices=["list", "set", "delete"])
     p_key.add_argument("vendor", nargs="?")
     p_key.set_defaults(func=_cmd_key)
+
+    # update
+    p_upd = sub.add_parser("update", help="Install the latest release")
+    p_upd.add_argument("--check", action="store_true", help="Only say whether there is a new version")
+    p_upd.set_defaults(func=_cmd_update)
 
     # install-desktop
     p_desk = sub.add_parser("install-desktop", help="Install Ubuntu Activities .desktop entry, Desktop shortcut & icon")
