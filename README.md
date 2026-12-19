@@ -6,9 +6,9 @@
 
 **Talk to your Ubuntu desktop and it does the work.** Skydive Ubuntu is a free, open-source alternative to OpenAI Skydive for Ubuntu Linux. It works on GNOME Wayland and X11, with any model, including local ones.
 
-[![Watch the demo: Skydive Ubuntu controlling an Ubuntu desktop by voice](docs/media/voice-demo.jpg)](docs/media/voice-demo.mp4)
+[![Watch the demo: Skydive Ubuntu controlling an Ubuntu desktop by voice](docs/media/voice-demo.jpg)](https://neelparekh17.github.io/Skydive_Ubuntu/)
 
-**[▶ Watch the demo](docs/media/voice-demo.mp4)** (6 minutes, with sound). By voice, Skydive sends WhatsApp messages, writes and sends an email, makes a thumbnail in Canva and puts it on a YouTube video, then has Claude Code build a small website and tests it.
+**[▶ Watch the demo](https://neelparekh17.github.io/Skydive_Ubuntu/)** (6 minutes, with sound). By voice, Skydive sends WhatsApp messages, writes and sends an email, makes a thumbnail in Canva and puts it on a YouTube video, then has Claude Code build a small website and tests it.
 
 *Waiting time is sped up (labelled on screen), and two waits for AI output are cut. Other chats, older messages and the email inbox are blurred.*
 
