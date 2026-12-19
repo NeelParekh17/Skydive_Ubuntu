@@ -4,7 +4,8 @@
 #   tests/wayland/run.sh .venv/bin/python tests/wayland/check.py
 set -euo pipefail
 
-export WL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export WL_DIR
 BASE="$(mktemp -d "${TMPDIR:-/tmp}/skydive-wl.XXXXXX")"
 PW_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export HOME="$BASE/home" XDG_RUNTIME_DIR="$BASE/rt" SKYDIVE_WL_LOG="$BASE/shell.log"
