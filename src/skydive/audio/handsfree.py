@@ -1,7 +1,7 @@
-"""Hands-free voice: listen continuously, find where speech starts and ends, act on "Hey Skydive …".
+"""Hands-free voice: listen continuously, find where speech starts and ends, act on "Hey TuxDive …".
 
 Everything here stays on this computer: speech is found by the Silero model bundled with
-faster-whisper and transcribed by a local model. Speech that is not addressed to Skydive is
+faster-whisper and transcribed by a local model. Speech that is not addressed to TuxDive is
 dropped right after the wake phrase check; it is never logged, saved or sent anywhere.
 """
 
@@ -28,9 +28,9 @@ from .recorder import (
 FRAME_BYTES = 1024  # 512 samples (32 ms), the size the Silero model expects
 FRAME_S = 0.032
 START_FRAMES = 3  # ~100 ms of speech opens an utterance
-START_OVER_SPEECH = (6, 12)  # while Skydive talks: 6 of the last 12 frames, so that a click does not cut it off
+START_OVER_SPEECH = (6, 12)  # while TuxDive talks: 6 of the last 12 frames, so that a click does not cut it off
 PRE_ROLL_OVER_SPEECH = 26  # ~830 ms: it takes longer to be sure then, and the first word still counts
-OWN_TAIL_S = 1.0  # the echo of Skydive's last word arrives after it has finished
+OWN_TAIL_S = 1.0  # the echo of TuxDive's last word arrives after it has finished
 MIC_DELAY_FRAMES = 2  # the microphone waits this long, so that what was played is always known before its echo
 PRE_ROLL_FRAMES = 14  # keep ~450 ms before that, so the first word is not clipped
 END_SILENCE_S = 0.9  # a pause this long ends a request
@@ -51,8 +51,11 @@ MAYBE_UNFINISHED_S = 1.2  # "open it in …" may go on, but may also be all
 
 LOCAL_STT = {"parakeet", "local", "faster-whisper", "whisper", "whisper-local", "fake"}
 
+_TUX = r"(?:tux|tucks|tuck'?s|tuks|tuk|tuck|tax|tusk|tusks|dux|ducks)"  # "Tux" as speech models write it
 _WAKE = re.compile(
-    r"\b(?:hey|hay|hi|hello|ok|okay)[\s,.!-]*(?:sky[\s-]?(?:dive|dives|dived|diver|drive|dave)|skype dive)\b[\s,.!?:-]*",
+    # "Skydive" was the name before TuxDive and still works
+    rf"\b(?:hey|hay|hi|hello|ok|okay)[\s,.!-]*(?:{_TUX}[\s-]?(?:dive|dives|dived|diver|drive|dave)"
+    r"|sky[\s-]?(?:dive|dives|dived|diver|drive|dave)|skype dive)\b[\s,.!?:-]*",
     re.I,
 )
 _STOP = {"stop", "stop it", "stop now", "stop that", "stop stop", "cancel", "cancel that", "cancel it", "abort", "never mind", "nevermind"}  # fmt: skip
@@ -63,7 +66,7 @@ _NO = {"no", "nope", "no thanks", "dont", "do not", "no dont", "deny", "dont do 
 _STOP_WORDS = frozenset("stop stopp cancel abort halt quiet silence enough".split())
 _STOP_EXTRA = frozenset(
     "please now it that thats this everything all talking speaking reading task the your you are doing what okay ok hey oh no just wait so"
-    " right immediately not wrong be shut up skydive skydives sky dive and i said he hes here heres".split()
+    " right immediately not wrong be shut up skydive skydives sky dive tuxdive tuxdives tux tucks dive and i said he hes here heres".split()
 )
 _KEEP_GOING = re.compile(r"\b(?:not|never)\s+(?:to\s+|just\s+)?(?:stop|cancel|abort|halt)\b")  # "do not stop"
 _LOOSE_STOP = re.compile(r"(?<!dont )(?<!not )\b(?:stop|cancel|shut up|be quiet)\b(?:\s+\w+){0,3}$")
@@ -74,7 +77,7 @@ _FILLER = set("ok okay yeah yes yep no nope thanks thank you hmm um uh so well r
 _ONE_WORD = set("enter return backspace escape delete undo redo copy paste cut save refresh reload back forward up down left right scroll next previous tab space play pause mute unmute maximize minimize close continue again more louder quieter".split())
 
 # The wake phrase as the speech model sometimes hears it; only trusted as a whole utterance or in a conversation
-_WAKE_MISHEARD = re.compile(r"^\W*(?:(?:here'?s|hey'?s|he'?s|hear)\s+)?sky[\s-]?dive\b[\s,.!?:-]*", re.I)
+_WAKE_MISHEARD = re.compile(r"^\W*(?:(?:here'?s|hey'?s|he'?s|hear)\s+)?(?:sky|tux|tucks)[\s-]?dive\b[\s,.!?:-]*", re.I)
 
 # Asked about first when said without the wake phrase, in case it was someone else in the room. Asking is a nuisance, so
 # only what cannot be undone counts: losing data, paying, publishing, turning the computer off. Not messages: people
@@ -114,7 +117,7 @@ def _plain(text: str) -> str:
 
 
 def is_stop(text: str) -> bool:
-    """True if this is only a wish to stop: "stop", "please stop talking", "Hey Skydive, stop it now"; not "stop the timer"."""
+    """True if this is only a wish to stop: "stop", "please stop talking", "Hey TuxDive, stop it now"; not "stop the timer"."""
     words = _plain(text).split()
     if not words or len(words) > 10 or _KEEP_GOING.search(" ".join(words)):
         return False
@@ -131,7 +134,7 @@ def repeats_request(text: str, task: str) -> bool:
 
 
 def is_own_voice(text: str, spoken: str) -> bool:
-    """True if `text`, heard while Skydive was saying `spoken`, is only a piece of that: a trace of echo, not the user."""
+    """True if `text`, heard while TuxDive was saying `spoken`, is only a piece of that: a trace of echo, not the user."""
     return bool(spoken) and f" {_plain(text)} " in f" {_plain(spoken)} "
 
 
@@ -155,8 +158,8 @@ class VoiceRouter:
         self._held_unaddressed = False
         self._asked = ""  # risky follow-up waiting for a yes
         self._asked_until = 0.0
-        self._just_asked = ""  # what the last thing heard was, if it was a request for Skydive
-        self._user_level = 0.0  # how loud the user talks to Skydive; 0: not known yet
+        self._just_asked = ""  # what the last thing heard was, if it was a request for TuxDive
+        self._user_level = 0.0  # how loud the user talks to TuxDive; 0: not known yet
 
     def complete(self, text: str) -> bool:
         """True if nothing more can be expected: a short built-in command such as "scroll down" or "next tab"."""
@@ -217,9 +220,9 @@ class VoiceRouter:
     ) -> tuple[str, str]:
         """See _route. `continues`: the same voice went on right after the last utterance. `loudness`: 0 if unknown.
 
-        "quiet" is speech far quieter than the user's. Without the wake phrase it is someone else, and not for Skydive."""
+        "quiet" is speech far quieter than the user's. Without the wake phrase it is someone else, and not for TuxDive."""
         addressed = bool(_WAKE.search(text))
-        invited = self.armed and not self._held  # "Hey Skydive" was just said, or the microphone button pressed
+        invited = self.armed and not self._held  # "Hey TuxDive" was just said, or the microphone button pressed
         if not (addressed or invited or _WAKE_MISHEARD.match(text) or self._stops(text)) and self._is_quiet(loudness):
             return "quiet", ""
         after_request, self._just_asked = self._just_asked, ""
@@ -255,7 +258,7 @@ class VoiceRouter:
     ) -> tuple[str, str]:
         """Return (action, text); action is ignore | unsure | stop | yes | no | armed | ask | steer | next | command.
 
-        "unsure" is speech during a conversation that is too short to act on; "ignore" was not for Skydive.
+        "unsure" is speech during a conversation that is too short to act on; "ignore" was not for TuxDive.
         When `busy=True`, an addressed utterance returns "steer" so the running task pivots cleanly.
         `take_next`: the running task was spoken, so the conversation is open and follow-ups need no wake phrase.
         They are judged like those after a task and return "next": to be started when the task ends. A correction
@@ -411,7 +414,7 @@ class Segmenter:
         self._pre: list[bytes] = []
         self._buf: list[bytes] = []
         self._voiced = 0
-        self._over: list[bool] = []  # frames that held the user's voice while Skydive was talking
+        self._over: list[bool] = []  # frames that held the user's voice while TuxDive was talking
         self._silent = 0
         self._peak = 0.0
         self._levels: list[float] = []
@@ -439,7 +442,7 @@ class Segmenter:
         return pcm
 
     def feed(self, frame: bytes, *, over_speech: bool = False, user: bool = True) -> bytes | None:
-        """`over_speech`: Skydive is talking; `user`: the frame holds more than Skydive's own voice."""
+        """`over_speech`: TuxDive is talking; `user`: the frame holds more than TuxDive's own voice."""
         self._clock += 1
         level = compute_rms_level(frame)
         self._levels = [*self._levels, level][-LEVEL_FRAMES:]
@@ -503,11 +506,11 @@ def stop_word_stt(fallback: Callable[[bytes, int], str]) -> Callable[[bytes, int
 
 
 class StopSpotter:
-    """Hears "stop" while Skydive speaks or works, without waiting for a pause in the sound.
+    """Hears "stop" while TuxDive speaks or works, without waiting for a pause in the sound.
 
-    The normal listener is deaf while Skydive speaks, and it only looks at finished utterances. This one looks at the
+    The normal listener is deaf while TuxDive speaks, and it only looks at finished utterances. This one looks at the
     last moments of sound several times a second and knows a single word. It listens to the echo-cancelled
-    microphone if there is one, so it does not hear Skydive's own voice.
+    microphone if there is one, so it does not hear TuxDive's own voice.
     """
 
     WINDOW_FRAMES = 60  # ~1.9 s
@@ -549,7 +552,7 @@ class StopSpotter:
             return not speaking or not _STOP_WORDS & set(_plain(text).split()) & set(_plain(speaking).split())
         if not speaking:
             return False
-        # Mixed with remains of Skydive's own voice: the word counts unless Skydive is saying it itself
+        # Mixed with remains of TuxDive's own voice: the word counts unless TuxDive is saying it itself
         m = _LOOSE_STOP.search(_plain(text))
         return bool(m) and m[0].split()[0] not in _plain(speaking).split()
 
@@ -675,10 +678,10 @@ class HandsFreeListener:
         self._early = (0, "", 0.0)  # (pause, text, ms it took) of the last look during a pause
         self._on_level = on_level
         self._on_speech_start = on_speech_start
-        self._on_nothing = on_nothing  # what seemed to be speech held no words, or only Skydive's own
-        self._own_speech = own_speech  # what Skydive is saying right now, or ""
+        self._on_nothing = on_nothing  # what seemed to be speech held no words, or only TuxDive's own
+        self._own_speech = own_speech  # what TuxDive is saying right now, or ""
         self._own_audible = own_audible  # and whether that can be heard already
-        self._playback = playback  # command that records the speakers: makes it possible to listen while Skydive talks
+        self._playback = playback  # command that records the speakers: makes it possible to listen while TuxDive talks
         self._canceller: Any = None  # kept when the microphone restarts: the room stays the same
         self._echo_cancel = echo_cancel
         self._use_cancelled = use_cancelled  # False: set up echo cancellation, but listen to the plain microphone
@@ -780,7 +783,7 @@ class HandsFreeListener:
         count, muted_until = 0, 0.0
         looked = False  # this pause was already sent for a first transcript
         delayed: list[bytes] = []
-        over = own = ""  # what Skydive was saying when the user began to talk
+        over = own = ""  # what TuxDive was saying when the user began to talk
         recent, recent_until = "", 0.0  # the same, and for a moment after it
         while not self._stop.is_set():
             frame = proc.stdout.read(FRAME_BYTES)
@@ -797,7 +800,7 @@ class HandsFreeListener:
                 self._on_tick()
             now = time.monotonic()
             if self._is_muted():
-                muted_until = now + 0.3  # let the room echo of Skydive's own voice fade
+                muted_until = now + 0.3  # let the room echo of TuxDive's own voice fade
             if now < muted_until:
                 if segmenter.active or segmenter._pre:
                     segmenter.reset()
@@ -825,7 +828,7 @@ class HandsFreeListener:
                         pcm = segmenter.finish()
             if not was_active and segmenter.active:
                 over = own or (recent if now < recent_until else "")
-                self.speaking = True  # before Skydive falls silent, so that nothing else starts to talk in between
+                self.speaking = True  # before TuxDive falls silent, so that nothing else starts to talk in between
                 if self._on_speech_start is not None:
                     try:
                         self._on_speech_start()

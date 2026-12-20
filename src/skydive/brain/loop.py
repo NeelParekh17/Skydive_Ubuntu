@@ -316,7 +316,7 @@ class BrainAgent:
         mode: Mode | None = None,
         callbacks: RunCallbacks | None = None,
     ) -> RunResult:
-        """Revert the most recent reversible step Skydive performed."""
+        """Revert the most recent reversible step TuxDive performed."""
         cb = callbacks or RunCallbacks()
         effective_mode = mode or Mode.parse(self.config.default_mode)
         if not self._undo_stack:
@@ -695,7 +695,7 @@ class BrainAgent:
         window: int = 0,
         _record_undo: bool = True,
     ) -> RunResult:
-        """Validate and run explicit Skydive command lines directly (used by MCP & scripts).
+        """Validate and run explicit TuxDive command lines directly (used by MCP & scripts).
 
         `elements` is the table that `#N` refers to (default: a fresh one). The first line that fails ends the
         run, because the lines after it were written for a screen that it should have produced.
@@ -1497,7 +1497,7 @@ class BrainAgent:
                     history.append(
                         "Your last reply held no valid command line, so NOTHING was done"
                         + (f" (you wrote: {said})" if said and not turn_rejected else "")
-                        + ". Reply with command lines only, starting now. They are plain text that Skydive runs for you. "
+                        + ". Reply with command lines only, starting now. They are plain text that TuxDive runs for you. "
                         'If the task is finished write done "summary"; if it cannot be done write done "FAILED: reason".'
                     )
                     force_vision = True
@@ -1629,7 +1629,7 @@ class BrainAgent:
 
         sys_msg = Message(
             "system",
-            "You are Skydive, a helpful, concise AI assistant running natively on Ubuntu Linux. "
+            "You are TuxDive, a helpful, concise AI assistant running natively on Ubuntu Linux. "
             "Respond directly in clean Markdown (headings, lists, code blocks as appropriate). "
             + (
                 "An up-to-date screenshot of the user's Ubuntu screen is attached; reference what you see accurately."

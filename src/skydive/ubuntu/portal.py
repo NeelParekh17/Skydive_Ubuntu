@@ -1,4 +1,4 @@
-"""Wayland screen capture and input for Skydive, through one shared desktop portal session.
+"""Wayland screen capture and input for TuxDive, through one shared desktop portal session.
 
 The portal itself is spoken by `portal_helper.py` in a separate process. The user approves screen sharing
 once in GNOME's own window; a restore token (mode 0600) then avoids asking again.
@@ -24,7 +24,7 @@ from .keys import to_x11_keysym_name
 
 SYSTEM_PYTHON = "/usr/bin/python3"
 RETRY_AFTER_S = 20.0  # after a refusal, do not put the question on screen again at once
-WAITING = "Skydive is waiting: allow screen sharing and remote interaction in the window GNOME has opened."
+WAITING = "TuxDive is waiting: allow screen sharing and remote interaction in the window GNOME has opened."
 
 
 class PortalUnavailable(RuntimeError):
@@ -41,7 +41,7 @@ def keysym_of_char(ch: str) -> int:
 
 
 def keysym_of_key(canonical: str) -> int:
-    """X11 keysym of one of Skydive's own key names, such as 'control' or 'page_up'."""
+    """X11 keysym of one of TuxDive's own key names, such as 'control' or 'page_up'."""
     from Xlib import XK
 
     name = to_x11_keysym_name(canonical)
@@ -52,7 +52,7 @@ def keysym_of_key(canonical: str) -> int:
 
 def _own_identity() -> list[str]:
     """GNOME remembers the screen permission per app and names the app after the systemd unit it runs in. Without a
-    unit of its own the helper counts as whatever started Skydive (a terminal, a browser), and each one asks again."""
+    unit of its own the helper counts as whatever started TuxDive (a terminal, a browser), and each one asks again."""
     runtime = f"/run/user/{os.getuid()}"
     if os.environ.get("XDG_RUNTIME_DIR", runtime) != runtime or not os.path.exists(f"{runtime}/systemd/private"):
         return []

@@ -149,7 +149,7 @@ def is_wayland() -> bool:
 
 
 def stop_shortcut() -> str:
-    """The emergency stop as shown to the user: GNOME on Wayland does not let Skydive see a plain Esc."""
+    """The emergency stop as shown to the user: GNOME on Wayland does not let TuxDive see a plain Esc."""
     return "Ctrl+Shift+Esc" if is_wayland() else "Esc ×2"
 
 

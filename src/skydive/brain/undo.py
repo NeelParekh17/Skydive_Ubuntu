@@ -1,4 +1,4 @@
-"""Which of Skydive's own steps can be taken back, and how."""
+"""Which of TuxDive's own steps can be taken back, and how."""
 
 from __future__ import annotations
 

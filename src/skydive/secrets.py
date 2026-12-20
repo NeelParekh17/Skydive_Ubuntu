@@ -152,7 +152,7 @@ def keyring_set(vendor: str, api_key: str) -> bool:
             old.delete()
         if api_key.strip():
             coll.create_item(
-                f"Skydive Ubuntu ({vendor})",
+                f"TuxDive ({vendor})",
                 attrs,
                 api_key.strip().encode("utf-8"),
                 replace=True,

@@ -1,4 +1,4 @@
-"""Guide drawings for programs without a window of their own (`skydive mcp`, the command line).
+"""Guide drawings for programs without a window of their own (`tuxdive mcp`, the command line).
 
 The overlay needs a Qt main loop, so it runs as a small separate process that is started by the first
 drawing and ends together with the program that started it.

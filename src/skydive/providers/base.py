@@ -28,7 +28,7 @@ _THINKS = re.compile(r"claude-(?:opus|sonnet|haiku|fable|mythos)-[5-9]|(?:^|/)(?
 
 
 def thinks_by_default(model: str) -> bool:
-    """Claude 5 and GPT-5 or later think unless told otherwise; Skydive asks them for low effort."""
+    """Claude 5 and GPT-5 or later think unless told otherwise; TuxDive asks them for low effort."""
     m = model.lower()
     return bool(_THINKS.search(m)) and "-pro" not in m and "-chat" not in m
 

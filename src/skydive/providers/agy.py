@@ -5,11 +5,11 @@ request. (`agy -p` takes only text, so the model first had to open each screensh
 Never reads, extracts, or touches any OAuth tokens or credential files.
 
 `agy` is a coding agent, and with the user's "always proceed" setting it would run its own tools without asking,
-past Skydive's SafetyGate. Text on the screen must never get that far, so there are three locks:
+past TuxDive's SafetyGate. Text on the screen must never get that far, so there are three locks:
 its agent profile has no tools, a hook denies every tool call (also of MCP servers, and also if `agy` ever ignores
 the profile), and `agy` is stopped as soon as it announces a tool call.
 
-`agy` saves every conversation, screenshots included, so Skydive deletes its own ones after each request.
+`agy` saves every conversation, screenshots included, so TuxDive deletes its own ones after each request.
 """
 
 from __future__ import annotations
@@ -46,15 +46,15 @@ MODEL_ALIASES: dict[str, tuple[str, str]] = {
 AGENT = "skydive-planner"
 _AGENT_FILE = f"""---
 name: {AGENT}
-description: Plans desktop steps as plain text for Skydive Ubuntu.
+description: Plans desktop steps as plain text for TuxDive.
 tools: []
 mainAgent: true
 subagent: false
 ---
 
-You are the planning model inside Skydive Ubuntu, a program that operates the user's Ubuntu desktop.
+You are the planning model inside TuxDive, a program that operates the user's Ubuntu desktop.
 You have no tools; never call one. Follow the [SYSTEM] part of the message and reply with plain text only. When it
-asks for command lines, writing them is how you act: Skydive reads your reply, checks each line for safety, carries
+asks for command lines, writing them is how you act: TuxDive reads your reply, checks each line for safety, carries
 it out and shows you the result next turn. So never say that you cannot run commands.
 """
 _DENY = json.dumps({"decision": "deny", "reason": "No tools here. Reply with plain text."})
@@ -89,7 +89,7 @@ def _workspace() -> Path:
 
 
 def _forget(sid: str) -> None:
-    """Delete what `agy` saved of one of Skydive's own conversations (it holds the screenshots)."""
+    """Delete what `agy` saved of one of TuxDive's own conversations (it holds the screenshots)."""
     try:
         if str(uuid.UUID(sid)) != sid:
             return
@@ -188,7 +188,7 @@ class AgyProvider:
             "--sandbox",
             "--agent",
             AGENT,
-            stdin=asyncio.subprocess.PIPE,  # agy exits on EOF, so it cannot outlive Skydive
+            stdin=asyncio.subprocess.PIPE,  # agy exits on EOF, so it cannot outlive TuxDive
             stdout=asyncio.subprocess.PIPE,
             stderr=stderr,
             cwd=cwd,
@@ -257,7 +257,7 @@ class AgyProvider:
                 return
         rc = await proc.wait()
         why = session.error_text()[-220:] or "no output"
-        hint = " `agy update` installs a version that Skydive can use." if method == "initialize" else ""
+        hint = " `agy update` installs a version that TuxDive can use." if method == "initialize" else ""
         raise ProviderError(f"Antigravity CLI exited {rc} early: {why}{hint}")
 
     def _rpc_error(self, err: dict[str, Any]) -> ProviderError:

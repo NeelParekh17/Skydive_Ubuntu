@@ -1,9 +1,9 @@
 ---
 name: skydive-ubuntu
-description: Observe, guide, and safely operate an Ubuntu Linux desktop through the Skydive Ubuntu MCP server (screenshots, AT-SPI2 elements, batched actions, and click-through annotations).
+description: Observe, guide, and safely operate an Ubuntu Linux desktop through the TuxDive MCP server (screenshots, AT-SPI2 elements, batched actions, and click-through annotations).
 ---
 
-# Skydive Ubuntu Desktop Control
+# TuxDive Desktop Control
 
 Use the `skydive` MCP server tools whenever the user asks you to inspect, point out, or operate GUI applications on Ubuntu Linux.
 

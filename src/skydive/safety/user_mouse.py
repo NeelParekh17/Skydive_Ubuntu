@@ -1,4 +1,4 @@
-"""Share the mouse with the user: while they are moving it, Skydive's input waits instead of stopping."""
+"""Share the mouse with the user: while they are moving it, TuxDive's input waits instead of stopping."""
 
 from __future__ import annotations
 

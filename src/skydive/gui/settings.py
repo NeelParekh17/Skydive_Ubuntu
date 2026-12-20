@@ -1,4 +1,4 @@
-"""Clean, minimal Settings dialog for Skydive Ubuntu."""
+"""Clean, minimal Settings dialog for TuxDive."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from ..audio.tts import DEFAULT_KOKORO_VOICE, KOKORO_VOICE_PRESETS, LocalSpeaker
 from ..config import MODEL_PRESETS, Config, split_spec
 from ..secrets import SUDO_KEY, key_vendor, keyring_delete, keyring_get, keyring_set, list_available_keys
 from ..ubuntu.shell import sudo_password_works
-from ..ubuntu.apps import list_running_windows
+from ..ubuntu.apps import is_own_name, list_running_windows
 from ..ubuntu.env import collect_diagnostics
 from .model_browser import ModelBrowserDialog
 from .qt_compat import EchoPassword, QtCore, QtWidgets, exec_dialog
@@ -122,7 +122,7 @@ class SettingsDialog(QtWidgets.QDialog):
         lay.addWidget(key_card)
 
         # Simple voice & safety toggles
-        self.chk_hands_free = QtWidgets.QCheckBox('Hands-free listening ("Hey Skydive")')
+        self.chk_hands_free = QtWidgets.QCheckBox('Hands-free listening ("Hey TuxDive")')
         self.chk_hands_free.setChecked(bool(self.config.hands_free))
         lay.addWidget(self.chk_hands_free)
 
@@ -195,7 +195,7 @@ class SettingsDialog(QtWidgets.QDialog):
         seen: set[str] = set()
         for win in list_running_windows():
             name = win.app_name.strip()
-            if name and name.lower() not in seen and "skydive" not in name.lower():
+            if name and name.lower() not in seen and not is_own_name(name):
                 seen.add(name.lower())
                 self.cmb_scope.addItem(f"Only {name}", name)
         if self.config.private_mode and self.config.private_app:
@@ -262,11 +262,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_privacy_shield.setChecked(bool(self.config.privacy_shield))
         lay.addWidget(self.chk_privacy_shield)
 
-        self.chk_barge_in = QtWidgets.QCheckBox("Voice Barge-In (Skydive goes quiet and listens when you talk)")
+        self.chk_barge_in = QtWidgets.QCheckBox("Voice Barge-In (TuxDive goes quiet and listens when you talk)")
         self.chk_barge_in.setChecked(bool(self.config.barge_in))
         lay.addWidget(self.chk_barge_in)
 
-        self.chk_browser_bridge = QtWidgets.QCheckBox("Browser CDP Bridge (use `skydive browser` DOM controls)")
+        self.chk_browser_bridge = QtWidgets.QCheckBox("Browser CDP Bridge (use `tuxdive browser` DOM controls)")
         self.chk_browser_bridge.setChecked(bool(self.config.browser_bridge))
         lay.addWidget(self.chk_browser_bridge)
 
@@ -425,7 +425,7 @@ class SettingsDialog(QtWidgets.QDialog):
             speed=speed,
             on_error=self.voice_error.emit,
         )
-        self._preview_speaker.speak("Hi! I'm Skydive, ready to help on Ubuntu.", force=True)
+        self._preview_speaker.speak("Hi! I'm TuxDive, ready to help on Ubuntu.", force=True)
 
     def closeEvent(self, event) -> None:
         if self._preview_speaker is not None:

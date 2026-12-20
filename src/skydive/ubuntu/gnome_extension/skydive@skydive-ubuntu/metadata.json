@@ -1,7 +1,7 @@
 {
   "uuid": "skydive@skydive-ubuntu",
-  "name": "Skydive Ubuntu",
-  "description": "Lets Skydive Ubuntu list, focus and close windows and use its talk and stop shortcuts on Wayland.",
+  "name": "TuxDive",
+  "description": "Lets TuxDive list, focus and close windows and use its talk and stop shortcuts on Wayland.",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
   "version": 1
 }

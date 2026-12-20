@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command installer for Skydive Ubuntu (X11 & GNOME Wayland, CPU & NVIDIA GPU).
+# One-command installer for TuxDive (X11 & GNOME Wayland, CPU & NVIDIA GPU).
 #
 # Usage:
 #   ./scripts/install.sh                     # Standard install (auto-detects GPU / Wayland hints)
@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "==> Setting up Skydive Ubuntu in $ROOT_DIR"
+echo "==> Setting up TuxDive in $ROOT_DIR"
 
 SYS_PKGS=(
   git curl
@@ -79,14 +79,15 @@ else
 fi
 
 mkdir -p "$HOME/.local/bin"
-ln -sf "$ROOT_DIR/.venv/bin/skydive" "$HOME/.local/bin/skydive"
+ln -sf "$ROOT_DIR/.venv/bin/tuxdive" "$HOME/.local/bin/tuxdive"
+ln -sf "$ROOT_DIR/.venv/bin/skydive" "$HOME/.local/bin/skydive"  # the name before TuxDive
 .venv/bin/skydive install-desktop
 
 if [[ "$WITH_GPU" -eq 1 ]]; then
   echo "==> Configuring NVIDIA CUDA 12 GPU acceleration"
   .venv/bin/skydive setup gpu
 elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-  echo "==> NVIDIA GPU detected! Run 'skydive setup gpu' anytime for CUDA voice acceleration (CPU already works)."
+  echo "==> NVIDIA GPU detected! Run 'tuxdive setup gpu' anytime for CUDA voice acceleration (CPU already works)."
 fi
 
 if [[ "$WITH_WAYLAND" -eq 1 ]] || [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
@@ -95,7 +96,7 @@ if [[ "$WITH_WAYLAND" -eq 1 ]] || [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; th
 fi
 
 echo ""
-echo "==> Skydive Ubuntu installed!"
-echo "    Check:    skydive doctor"
-echo "    Sandbox:  skydive sandbox"
-echo "    GUI:      skydive gui"
+echo "==> TuxDive installed!"
+echo "    Check:    tuxdive doctor"
+echo "    Sandbox:  tuxdive sandbox"
+echo "    GUI:      tuxdive gui"

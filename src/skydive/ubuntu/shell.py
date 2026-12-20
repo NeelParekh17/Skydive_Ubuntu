@@ -17,7 +17,7 @@ from typing import Callable
 from ..config import data_dir
 from ..secrets import SUDO_KEY, keyring_get, redact
 
-# Apps Skydive starts publish their accessibility tree, so the agent can read and press their controls
+# Apps TuxDive starts publish their accessibility tree, so the agent can read and press their controls
 # by name instead of guessing from pixels. GTK apps do this by themselves; these toolkits must be asked
 # when the process starts (an app that is already running keeps its choice until it is restarted).
 A11Y_ENV: dict[str, str] = {
@@ -28,7 +28,7 @@ A11Y_ENV: dict[str, str] = {
 
 
 def launch_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """The environment for an app or command Skydive starts: the current one, with accessibility on."""
+    """The environment for an app or command TuxDive starts: the current one, with accessibility on."""
     env = {k: v for k, v in os.environ.items() if k != "NO_AT_BRIDGE"}  # NO_AT_BRIDGE=1 hides GTK apps
     env.update(A11Y_ENV)
     if extra:
@@ -48,7 +48,7 @@ _SHELL_META = re.compile(r"[;|<>`$(){}\n\\*?!#]|(?<!&)&(?!&)")
 _ADMIN = re.compile(r"\b(?:sudo|pkexec|doas)\b")
 # sudo runs this to get the password, because the command has no terminal. It gives the saved password once to each
 # sudo process; if there is none, or that sudo asks again because it was wrong, the user is asked in a window.
-ASKPASS_TITLE = "Skydive: administrator password"
+ASKPASS_TITLE = "TuxDive: administrator password"
 _ASKPASS = f"""#!/bin/sh
 saved="$SKYDIVE_SUDO_DIR/password"
 if [ -n "$SKYDIVE_SUDO_DIR" ] && [ -f "$saved" ] && [ ! -e "$saved.$PPID" ]; then

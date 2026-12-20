@@ -9,7 +9,7 @@ description = "Open-source, model-agnostic voice and screen computer-use agent b
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-authors = [{ name = "Skydive Ubuntu Contributors" }]
+authors = [{ name = "TuxDive Contributors" }]
 keywords = ["computer-use", "ai-agent", "ubuntu", "linux", "voice", "screen", "mcp"]
 classifiers = [
   "Operating System :: POSIX :: Linux",
@@ -52,7 +52,8 @@ dev = [
 ]
 
 [project.scripts]
-skydive = "skydive.cli:main"
+tuxdive = "skydive.cli:main"
+skydive = "skydive.cli:main"  # the name before TuxDive
 
 [tool.setuptools.packages.find]
 where = ["src"]

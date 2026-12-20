@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Environment-safe desktop launcher for Skydive Ubuntu.
+# Environment-safe desktop launcher for TuxDive.
 # Avoids `set -u` because user ~/.profile or ~/.bashrc often references unset vars like $LD_LIBRARY_PATH.
 
 LOG_DIR="$HOME/.local/share/skydive"
@@ -8,7 +8,7 @@ LOG_FILE="$LOG_DIR/gui.log"
 export PATH="$HOME/.local/bin:$PATH"
 
 {
-  echo "=== Skydive Ubuntu launch $(date) ==="
+  echo "=== TuxDive launch $(date) ==="
   if [ -f "$HOME/.profile" ]; then
     # shellcheck disable=SC1091
     source "$HOME/.profile" 2>/dev/null || true

@@ -1,13 +1,13 @@
 {
   "name": "skydive-ubuntu-marketplace",
   "owner": {
-    "name": "Skydive Ubuntu Contributors"
+    "name": "TuxDive Contributors"
   },
   "plugins": [
     {
       "name": "skydive-ubuntu",
       "source": "./",
-      "description": "Control and visually guide an Ubuntu desktop safely through Skydive Ubuntu's MCP server (AT-SPI2, X11/Wayland portals, SafetyGate)."
+      "description": "Control and visually guide an Ubuntu desktop safely through TuxDive's MCP server (AT-SPI2, X11/Wayland portals, SafetyGate)."
     }
   ]
 }

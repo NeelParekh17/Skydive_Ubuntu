@@ -130,8 +130,8 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
     extra: dict[str, str] = {}
     if vendor == "openrouter":
         extra = {
-            "HTTP-Referer": "https://github.com/skydive-ubuntu/skydive-ubuntu",
-            "X-Title": "Skydive Ubuntu",
+            "HTTP-Referer": "https://github.com/NeelParekh17/TuxDive",
+            "X-Title": "TuxDive",
         }
     return OpenAICompatibleProvider(
         model,

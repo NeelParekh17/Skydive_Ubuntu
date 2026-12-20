@@ -1,4 +1,4 @@
-"""Full CLI entrypoint for Skydive Ubuntu (`skydive`)."""
+"""Full CLI entrypoint for TuxDive (`skydive`)."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     cfg.provider = "fake:demo"
     cfg.decider = "local"
     mode = Mode.GUIDE if args.guide else Mode.DRY_RUN
-    text = "Show me how Skydive works in Guide mode" if args.guide else "Demo dry-run on my Ubuntu desktop"
+    text = "Show me how TuxDive works in Guide mode" if args.guide else "Demo dry-run on my Ubuntu desktop"
     agent = BrainAgent(cfg, fake=True)
     cb = RunCallbacks(
         on_step=lambda s: print(f"  [{s.status}] {s.command}  {s.detail}"),
@@ -148,7 +148,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     res = asyncio.run(agent.run(text, mode=mode, callbacks=cb))
     print(f"\n{'OK' if res.ok else 'FAILED'}: {res.summary}")
     if res.telemetry_path:
-        print(f"Timing log: {res.telemetry_path} (inspect with `skydive replay`)")
+        print(f"Timing log: {res.telemetry_path} (inspect with `tuxdive replay`)")
     return 0 if res.ok else 1
 
 
@@ -295,7 +295,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         if not gpu:
             print(
                 "No NVIDIA GPU detected via `nvidia-smi`.\n"
-                "Skydive's offline voice (faster-whisper + Kokoro TTS) already works on CPU.\n"
+                "TuxDive's offline voice (faster-whisper + Kokoro TTS) already works on CPU.\n"
                 "If you have an NVIDIA card, install the proprietary driver first (`sudo ubuntu-drivers install`) and reboot."
             )
             return 1
@@ -369,9 +369,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         problems.append("No active display detected (ensure DISPLAY is set or run inside your Ubuntu desktop session).")
     if d.session_type == "wayland":
         if not d.wayland_portal_ok or not d.wayland_gstreamer_ok:
-            problems.append("Wayland ScreenCast/RemoteDesktop portal or GStreamer PipeWire bindings missing; run `skydive setup wayland`.")
+            problems.append("Wayland ScreenCast/RemoteDesktop portal or GStreamer PipeWire bindings missing; run `tuxdive setup wayland`.")
         if not d.gnome_extension_ok:
-            problems.append("Skydive GNOME Shell extension is not active (needed on Wayland for window IDs & global shortcuts); run `skydive setup wayland`.")
+            problems.append("TuxDive GNOME Shell extension is not active (needed on Wayland for window IDs & global shortcuts); run `tuxdive setup wayland`.")
 
     keys = list_available_keys()
     vendor, _ = split_spec(cfg.provider)
@@ -379,7 +379,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         vendor not in ("fake", "agy", "antigravity", "chatgpt", "codex", "ollama", "lmstudio", "vllm", "openai-compatible")
         and not cfg.api_key(vendor)
     ):
-        problems.append(f"Selected planner `{cfg.provider}` needs a key: run `skydive key set {vendor}` or export its env var.")
+        problems.append(f"Selected planner `{cfg.provider}` needs a key: run `tuxdive key set {vendor}` or export its env var.")
 
     ping_result: dict[str, object] | None = None
     if args.ping or args.ping_spec:
@@ -467,7 +467,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         for i, p in enumerate(problems, start=1):
             print(f"  {i}. {p}")
     else:
-        print("\nEverything looks ready! Launch the app with `skydive gui` or try `skydive sandbox`.")
+        print("\nEverything looks ready! Launch the app with `tuxdive gui` or try `tuxdive sandbox`.")
     return 0
 
 
@@ -497,7 +497,7 @@ def _cmd_notes(args: argparse.Namespace) -> int:
     if action == "list":
         data = store.load()
         if not data:
-            print("No per-app notes configured. Add one with: skydive notes add Firefox \"Always open links in new tabs\"")
+            print("No per-app notes configured. Add one with: tuxdive notes add Firefox \"Always open links in new tabs\"")
             return 0
         for app, items in sorted(data.items()):
             print(f"[{app}]")
@@ -506,14 +506,14 @@ def _cmd_notes(args: argparse.Namespace) -> int:
         return 0
     if action == "add":
         if not args.app or not args.note:
-            print("Usage: skydive notes add <AppName> <NoteText>", file=sys.stderr)
+            print("Usage: tuxdive notes add <AppName> <NoteText>", file=sys.stderr)
             return 2
         store.add(args.app, args.note)
         print(f"Added note for {args.app}.")
         return 0
     if action == "remove":
         if not args.app:
-            print("Usage: skydive notes remove <AppName>", file=sys.stderr)
+            print("Usage: tuxdive notes remove <AppName>", file=sys.stderr)
             return 2
         ok = store.remove(args.app)
         print(f"Removed notes for {args.app}." if ok else f"No notes found for {args.app}.")
@@ -539,7 +539,7 @@ def _cmd_workflows(args: argparse.Namespace) -> int:
         return 0
     if action == "show":
         if not args.name:
-            print("Usage: skydive workflows show <name>", file=sys.stderr)
+            print("Usage: tuxdive workflows show <name>", file=sys.stderr)
             return 2
         wf = store.get(args.name)
         if wf is None:
@@ -549,7 +549,7 @@ def _cmd_workflows(args: argparse.Namespace) -> int:
         return 0
     if action == "remove":
         if not args.name:
-            print("Usage: skydive workflows remove <name>", file=sys.stderr)
+            print("Usage: tuxdive workflows remove <name>", file=sys.stderr)
             return 2
         ok = store.remove(args.name)
         print(f"Removed workflow '{args.name}'." if ok else f"No workflow matches '{args.name}'.")
@@ -560,7 +560,7 @@ def _cmd_workflows(args: argparse.Namespace) -> int:
         return 0
     if action == "export":
         if not args.name:
-            print("Usage: skydive workflows export <output.json> [--workflow <name>]", file=sys.stderr)
+            print("Usage: tuxdive workflows export <output.json> [--workflow <name>]", file=sys.stderr)
             return 2
         count = store.export_to(Path(args.name), name=str(getattr(args, "workflow", "") or ""))
         if count == 0:
@@ -570,7 +570,7 @@ def _cmd_workflows(args: argparse.Namespace) -> int:
         return 0
     if action == "import":
         if not args.name:
-            print("Usage: skydive workflows import <input.json or the name of a starter workflow>", file=sys.stderr)
+            print("Usage: tuxdive workflows import <input.json or the name of a starter workflow>", file=sys.stderr)
             return 2
         src = Path(args.name)
         starters = Path(__file__).parent / "starter_workflows"
@@ -608,7 +608,7 @@ def _cmd_key(args: argparse.Namespace) -> int:
         return 0
     if action == "set":
         if not args.vendor:
-            print("Usage: skydive key set <vendor>", file=sys.stderr)
+            print("Usage: tuxdive key set <vendor>", file=sys.stderr)
             return 2
         secret = getpass.getpass(f"Enter API key for {args.vendor} (input hidden): ").strip()
         if not secret:
@@ -621,7 +621,7 @@ def _cmd_key(args: argparse.Namespace) -> int:
         return 1
     if action == "delete":
         if not args.vendor:
-            print("Usage: skydive key delete <vendor>", file=sys.stderr)
+            print("Usage: tuxdive key delete <vendor>", file=sys.stderr)
             return 2
         keyring_delete(args.vendor.lower())
         print(f"Deleted {args.vendor} key from GNOME Keyring (if present).")
@@ -635,7 +635,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
     try:
         version = updater.latest_version()
         if not updater.is_newer(version):
-            print(f"Skydive {__version__} is the latest version.")
+            print(f"TuxDive {__version__} is the latest version.")
             return 0
         print(f"Version {version} is available (you have {__version__}): {updater.release_page(version)}")
         if args.check:
@@ -644,7 +644,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
     except updater.UpdateError as exc:
         print(exc, file=sys.stderr)
         return 1
-    print(f"Updated to {version}. Restart Skydive if it is open.")
+    print(f"Updated to {version}. Restart TuxDive if it is open.")
     return 0
 
 
@@ -668,7 +668,7 @@ def _cmd_install_desktop(args: argparse.Namespace) -> int:
         "[Desktop Entry]\n"
         "Version=1.0\n"
         "Type=Application\n"
-        "Name=Skydive Ubuntu\n"
+        "Name=TuxDive\n"
         "GenericName=AI Voice & Screen Agent\n"
         "Comment=Model-agnostic voice and screen computer-use agent for Ubuntu\n"
         f"Exec={exec_line}\n"
@@ -676,7 +676,7 @@ def _cmd_install_desktop(args: argparse.Namespace) -> int:
         "Terminal=false\n"
         "StartupNotify=true\n"
         "Categories=Utility;Accessibility;Development;\n"
-        "Keywords=ai;agent;voice;skydive;freefall;automation;\n"
+        "Keywords=ai;agent;voice;tuxdive;skydive;freefall;automation;\n"
     )
     apps_dir = Path.home() / ".local/share/applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
@@ -711,7 +711,7 @@ def _cmd_install_desktop(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="skydive",
+        prog="tuxdive",
         description=f"{APP_NAME} v{__version__} — Open-source, model-agnostic voice & screen agent for Ubuntu Linux.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -837,7 +837,7 @@ def build_parser() -> argparse.ArgumentParser:
     # install-desktop
     p_desk = sub.add_parser("install-desktop", help="Install Ubuntu Activities .desktop entry, Desktop shortcut & icon")
     p_desk.add_argument("--desktop", action="store_true", help="Also place a trusted shortcut on ~/Desktop")
-    p_desk.add_argument("--autostart", action="store_true", help="Also start Skydive Ubuntu on login")
+    p_desk.add_argument("--autostart", action="store_true", help="Also start TuxDive on login")
     p_desk.set_defaults(func=_cmd_install_desktop)
 
     return p

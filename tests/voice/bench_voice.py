@@ -1,4 +1,4 @@
-"""Measure Skydive's hands-free voice on this computer: what it hears, what it ignores and how long it takes.
+"""Measure TuxDive's hands-free voice on this computer: what it hears, what it ignores and how long it takes.
 
     .venv/bin/python tests/voice/bench_voice.py --stt local:large-v3-turbo --out /tmp/voice.json
 
@@ -84,13 +84,13 @@ BUSY_TALK = [
     "The bus stop is across the road.", "I could not stop laughing.", "He works as a quality manager.",
     "Please do not cancel the meeting.", "The rain should stop by evening.",
 ]  # fmt: skip
-STOPS = ["stop", "Hey Skydive, stop", "please stop", "cancel that"]
+STOPS = ["stop", "Hey TuxDive, stop", "please stop", "cancel that"]
 PAUSED = [
-    ("Hey Skydive, open the Downloads folder", "then sort the files by date", "date"),
-    ("Hey Skydive, search for flights to Delhi", "leaving next Friday", "friday"),
-    ("Hey Skydive, write an email to Rahul", "saying the meeting is tomorrow", "tomorrow"),
-    ("Hey Skydive, make a new folder", "call it holiday photos", "holiday"),
-    ("Hey Skydive, play the video", "the one about the solar system", "solar"),
+    ("Hey TuxDive, open the Downloads folder", "then sort the files by date", "date"),
+    ("Hey TuxDive, search for flights to Delhi", "leaving next Friday", "friday"),
+    ("Hey TuxDive, write an email to Rahul", "saying the meeting is tomorrow", "tomorrow"),
+    ("Hey TuxDive, make a new folder", "call it holiday photos", "holiday"),
+    ("Hey TuxDive, play the video", "the one about the solar system", "solar"),
 ]
 NUM = {"zero": "0", "four": "4", "ten": "10", "twelve": "12", "fifteen": "15", "twenty": "20", "thirty": "30", "three": "3"}
 
@@ -225,7 +225,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stt", default="local:base")
     ap.add_argument("--out", default="")
-    ap.add_argument("--recordings", default="", help="folder with 01.wav ... 36.wav: you saying 'Hey Skydive, <command>'")
+    ap.add_argument("--recordings", default="", help="folder with 01.wav ... 36.wav: you saying 'Hey TuxDive, <command>'")
     a = ap.parse_args()
     backend = get_stt(a.stt, Config(stt=a.stt, stt_language="en"))
     stt_ms: list[float] = []
@@ -254,7 +254,7 @@ def main() -> None:
                         continue
                     speech = _pcm_to_float32_16k(*read_wav_file(wav))
                 else:
-                    speech = say(f"Hey Skydive, {text}.", voice)
+                    speech = say(f"Hey TuxDive, {text}.", voice)
                 acts, texts = hear(room(speech, snr, tail=27.0 if snr else 1.6), detector, stt)  # an utterance may last 25 s
                 if closed_at:
                     waits.append(closed_at[0] - 0.7 - len(speech) / RATE)
@@ -304,7 +304,7 @@ def main() -> None:
     whole = 0
     for voice in VOICES:  # people often end a sentence much more quietly than they began it
         for text, details in COMMANDS[18:]:
-            x = say(f"Hey Skydive, {text}.", voice).copy()
+            x = say(f"Hey TuxDive, {text}.", voice).copy()
             x *= np.interp(np.arange(len(x)) / len(x), [0, 0.5, 1], [1, 1, 0.3])
             acts, _ = hear(room(x, None), detector, stt)
             whole += details_ok(details, next((s for act, s in acts if act in {"command", "ask"}), ""))
@@ -322,7 +322,7 @@ def main() -> None:
         return h
 
     for n, (text, _d) in enumerate(COMMANDS[:18]):
-        x = say(f"Hey Skydive, {text}.", VOICES[n % 6])
+        x = say(f"Hey TuxDive, {text}.", VOICES[n % 6])
         ms = live(room(x, None, lead=lead), lead + len(x) / RATE, listener)
         times.append(ms) if ms is not None else None
         gone += ms is None

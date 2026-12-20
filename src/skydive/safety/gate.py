@@ -53,7 +53,7 @@ _LINUX_DANGER = re.compile(
 
 # Self-spawning skydive with safety flags turned off
 _SELF_SPAWN = re.compile(
-    r"(?:python[\d.]*\s+-m\s+skydive|\bskydive\b)\s+(?:run|serve|gui|mcp)\b",
+    r"(?:python[\d.]*\s+-m\s+skydive(?:\.cli)?|\b(?:skydive|tuxdive)\b)\s+(?:run|serve|gui|mcp)\b",
     re.I,
 )
 # Tools that press keys and buttons themselves: through `run` they would go around mode, shield and confirmations
@@ -154,7 +154,7 @@ def danger_reason(text: str) -> str | None:
                 return f"runs as administrator ({found})"
             return f"dangerous shell command ({found})"
         if _SELF_SPAWN.search(candidate) and _CHECKS_OFF.search(candidate):
-            return "launches another Skydive agent with safety checks disabled"
+            return "launches another TuxDive agent with safety checks disabled"
     return None
 
 
@@ -223,7 +223,7 @@ class SafetyGate:
             if danger := danger_reason(text):
                 return _always_ask(danger)
             if _SELF_SPAWN.search(text) or _SELF_SPAWN.search(normalize_shell_text(text)):
-                return self._maybe_confirm("launching another Skydive instance", 0.9)
+                return self._maybe_confirm("launching another TuxDive instance", 0.9)
             # Multi-line text presses Return mid-stream (could send message / execute command)
             if any(ch in LINE_BREAKS for ch in text):
                 return self._maybe_confirm("typed text contains a newline/Return", 0.8)

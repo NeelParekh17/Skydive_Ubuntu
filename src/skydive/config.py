@@ -1,4 +1,4 @@
-"""Configuration, XDG paths, vendor specs, and model presets for Skydive Ubuntu."""
+"""Configuration, XDG paths, vendor specs, and model presets for TuxDive."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "whisper-local": "http://127.0.0.1:8178/v1",
 }
 
-# Curated starter presets shown in UI and `skydive models` (any custom model ID works too!)
+# Curated starter presets shown in UI and `tuxdive models` (any custom model ID works too!)
 MODEL_PRESETS: list[dict[str, str]] = [
     {
         "spec": "agy:gemini-helium",
@@ -150,7 +150,7 @@ _TABLES = ("base_urls", "key_envs")
 
 @dataclass
 class Config:
-    """User configuration for Skydive Ubuntu."""
+    """User configuration for TuxDive."""
 
     provider: str = "fake:demo"
     decider: str = "local"
@@ -170,17 +170,17 @@ class Config:
     max_tokens: int = 700
     coordinate_space: str = "auto"  # auto | pixels | norm1000
     talk_shortcut: str = "ctrl+space"
-    hands_free: bool = False  # always listen on this computer for "Hey Skydive ..."
-    follow_up_seconds: int = 60  # after a voice task, take the next request without "Hey Skydive"; 0 = off
+    hands_free: bool = False  # always listen on this computer for "Hey TuxDive ..."
+    follow_up_seconds: int = 60  # after a voice task, take the next request without "Hey TuxDive"; 0 = off
     tree_first: bool = True  # Use fast agent-desktop accessibility tree (no screenshot) when available
     private_mode: bool = False
     private_app: str = ""
     privacy_shield: bool = True  # hide password managers and password prompts from screenshots
     shield_apps: str = ""  # more apps or window titles to hide, separated by commas
-    barge_in: bool = True  # keep listening while Skydive talks (its own voice is subtracted, see audio/echo.py)
-    browser_bridge: bool = False  # read pages in the browser started by `skydive browser` (see ubuntu/cdp.py)
+    barge_in: bool = True  # keep listening while TuxDive talks (its own voice is subtracted, see audio/echo.py)
+    browser_bridge: bool = False  # read pages in the browser started by `tuxdive browser` (see ubuntu/cdp.py)
     grounder: str = ""  # optional vendor:model that double-checks where a named button is
-    record_frames: bool = False  # keep the screenshots of each task on this computer for `skydive replay`
+    record_frames: bool = False  # keep the screenshots of each task on this computer for `tuxdive replay`
     app_notes_enabled: bool = True
     brain_host: str = "127.0.0.1"
     brain_port: int = 8765
@@ -234,7 +234,7 @@ class Config:
                 return "true" if v else "false"
             return q(v) if isinstance(v, str) else str(round(v, 2) if isinstance(v, float) else v)
 
-        lines = ["# Skydive Ubuntu configuration (~/.config/skydive/config.toml)"]
+        lines = ["# TuxDive configuration (~/.config/skydive/config.toml)"]
         lines += [f"{f.name} = {show(getattr(self, f.name))}" for f in fields(self) if f.name not in _TABLES]
         if self.base_urls:
             lines.append("\n[base_urls]")

@@ -115,7 +115,7 @@ class CommandPopover(QtWidgets.QWidget):
         self.mic_idle_text = ""
 
         self.setObjectName("PopoverRoot")
-        self.setWindowTitle("Skydive")
+        self.setWindowTitle("TuxDive")
         self.setWindowIcon(make_app_icon())
         self.setStyleSheet(POPOVER_QSS)
         self.setFixedWidth(400)
@@ -127,7 +127,7 @@ class CommandPopover(QtWidgets.QWidget):
         # Minimal header
         hdr = QtWidgets.QHBoxLayout()
         hdr.setContentsMargins(2, 0, 2, 0)
-        lbl_brand = QtWidgets.QLabel("Skydive")
+        lbl_brand = QtWidgets.QLabel("TuxDive")
         lbl_brand.setStyleSheet("font-size: 14px; font-weight: 600; color: #F4F4F5;")
         hdr.addWidget(lbl_brand)
 
@@ -161,7 +161,7 @@ class CommandPopover(QtWidgets.QWidget):
 
         self.txt_ask = QtWidgets.QLineEdit()
         self.txt_ask.setObjectName("BarInput")
-        self.txt_ask.setPlaceholderText("Ask Skydive…")
+        self.txt_ask.setPlaceholderText("Ask TuxDive…")
         self.txt_ask.returnPressed.connect(self._submit_clicked)
         input_row.addWidget(self.txt_ask, 1)
 

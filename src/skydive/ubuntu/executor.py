@@ -385,7 +385,7 @@ class UbuntuExecutor:
             time.sleep(0.1)
 
     def focus_work_window(self) -> bool:
-        """Make sure real input reaches the app the model looked at, never Skydive's own window."""
+        """Make sure real input reaches the app the model looked at, never TuxDive's own window."""
         if self.fake or not has_desktop() or (is_wayland() and not shell_ext.available()):
             return True
         pinned, self._pinned_xid = self._pinned_xid, 0
@@ -521,7 +521,7 @@ class UbuntuExecutor:
         if portal and not text.isascii():
             # The portal can only press keys that the keyboard layout has, so other letters are pasted
             if not shell_ext.lend_clipboard(text):
-                return False, "typing these letters on Wayland needs the GNOME extension: run `skydive setup wayland`"
+                return False, "typing these letters on Wayland needs the GNOME extension: run `tuxdive setup wayland`"
             time.sleep(0.15)
             front = next((w for w in list_running_windows() if w.active), None)
             in_terminal = front is not None and is_terminal(front.app_name)
@@ -1110,7 +1110,7 @@ class UbuntuExecutor:
         if not (self._xtest and self._xtest.available):
             return ExecResult(
                 False,
-                error="mouse and keyboard control is not available; run `skydive doctor`",
+                error="mouse and keyboard control is not available; run `tuxdive doctor`",
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 

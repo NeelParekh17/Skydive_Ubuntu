@@ -36,12 +36,13 @@ cat > "$STAGE/usr/local/bin/skydive" <<'EOF'
 set -euo pipefail
 VENV="/opt/skydive-ubuntu/.venv"
 if [[ ! -x "$VENV/bin/skydive" ]]; then
-  echo "Skydive environment not initialized. Run: sudo dpkg-reconfigure skydive-ubuntu" >&2
+  echo "TuxDive environment not initialized. Run: sudo dpkg-reconfigure skydive-ubuntu" >&2
   exit 1
 fi
 exec "$VENV/bin/skydive" "$@"
 EOF
 chmod 0755 "$STAGE/usr/local/bin/skydive"
+ln -s skydive "$STAGE/usr/local/bin/tuxdive"  # "skydive" was the name before TuxDive and keeps working
 
 cat > "$STAGE/usr/share/icons/hicolor/scalable/apps/skydive-ubuntu.svg" <<'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
@@ -55,15 +56,15 @@ cat > "$STAGE/usr/share/applications/skydive-ubuntu.desktop" <<'EOF'
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Skydive Ubuntu
+Name=TuxDive
 GenericName=AI Voice & Screen Agent
 Comment=Model-agnostic voice and screen computer-use agent for Ubuntu (X11 & GNOME Wayland)
-Exec=/usr/local/bin/skydive gui
+Exec=/usr/local/bin/tuxdive gui
 Icon=skydive-ubuntu
 Terminal=false
 StartupNotify=true
 Categories=Utility;Accessibility;Development;
-Keywords=ai;agent;voice;skydive;automation;ubuntu;
+Keywords=ai;agent;voice;tuxdive;skydive;automation;ubuntu;
 EOF
 
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -72,7 +73,7 @@ Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}
-Maintainer: Skydive Ubuntu Contributors <https://github.com/NeelParekh17/Skydive_Ubuntu>
+Maintainer: TuxDive Contributors <https://github.com/NeelParekh17/TuxDive>
 Depends: python3 (>= 3.11), python3-venv, python3-gi, gir1.2-atspi-2.0, at-spi2-core, pulseaudio-utils, xdg-utils, zenity, gnome-keyring, libsecret-1-0
 Recommends: pkexec, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, xdg-desktop-portal-gnome, speech-dispatcher, espeak-ng, gnome-shell-extension-appindicator
 Description: Open-source voice and screen computer-use agent for Ubuntu Linux
@@ -86,8 +87,8 @@ cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 APP="/opt/skydive-ubuntu"
-echo "Setting up the Skydive Ubuntu Python environment in $APP/.venv (downloads packages, may take a few minutes) ..."
-GPU=0  # `skydive setup gpu` was run in the version that is being replaced
+echo "Setting up the TuxDive Python environment in $APP/.venv (downloads packages, may take a few minutes) ..."
+GPU=0  # `tuxdive setup gpu` was run in the version that is being replaced
 if [[ -x "$APP/.venv/bin/pip" ]] && "$APP/.venv/bin/pip" show onnxruntime-gpu >/dev/null 2>&1; then GPU=1; fi
 [[ -x "$APP/.venv/bin/python" ]] || python3 -m venv "$APP/.venv"
 "$APP/.venv/bin/pip" install --quiet --upgrade pip
@@ -96,9 +97,9 @@ if [[ -x "$APP/.venv/bin/pip" ]] && "$APP/.venv/bin/pip" show onnxruntime-gpu >/
 "$APP/.venv/bin/pip" install --quiet --force-reinstall --no-deps "$APP"
 if [[ "$GPU" -eq 1 ]]; then
   echo "Setting up voice on the graphics card again ..."
-  "$APP/.venv/bin/skydive" setup gpu || echo "That did not work; voice runs on the processor. Try: sudo skydive setup gpu"
+  "$APP/.venv/bin/skydive" setup gpu || echo "That did not work; voice runs on the processor. Try: sudo tuxdive setup gpu"
 fi
-echo "Skydive Ubuntu installed. Run 'skydive doctor' or 'skydive gui' as your normal user."
+echo "TuxDive installed. Run 'tuxdive doctor' or 'tuxdive gui' as your normal user."
 EOF
 cat > "$STAGE/DEBIAN/postrm" <<'EOF'
 #!/usr/bin/env bash

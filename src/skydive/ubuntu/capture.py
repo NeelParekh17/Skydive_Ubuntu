@@ -118,7 +118,7 @@ class ScreenCapturer:
 
     @contextmanager
     def clean(self) -> Iterator[None]:
-        """While this is open, Skydive's own overlay is not in the picture: the model must not mistake the
+        """While this is open, TuxDive's own overlay is not in the picture: the model must not mistake the
         companion for part of an app, and its movement must not look like the app reacting."""
         with self._clean_lock:
             self._clean_depth += 1
@@ -143,7 +143,7 @@ class ScreenCapturer:
             img = Image.new("RGB", (1280, 720), color=(24, 28, 38))
             draw = ImageDraw.Draw(img)
             draw.rectangle([40, 40, 1240, 100], fill=(38, 45, 62))
-            draw.text((64, 62), "Skydive Ubuntu — Simulated Desktop (1280x720)", fill=(235, 240, 250))
+            draw.text((64, 62), "TuxDive — Simulated Desktop (1280x720)", fill=(235, 240, 250))
             draw.rectangle([460, 290, 820, 420], outline=(255, 122, 47), width=3)
             draw.text((530, 345), "Demo Target Window", fill=(255, 255, 255))
             return img, 0, 0, 1280, 720
@@ -181,7 +181,7 @@ class ScreenCapturer:
             elif shutil.which("gnome-screenshot"):
                 subprocess.run(["gnome-screenshot", "-f", tmp_path], check=True, timeout=5, capture_output=True)
             else:
-                raise RuntimeError(problem or "no way to take a screenshot was found; run `skydive doctor`")
+                raise RuntimeError(problem or "no way to take a screenshot was found; run `tuxdive doctor`")
             img = Image.open(tmp_path).convert("RGB")
             return img, 0, 0, img.width, img.height
         finally:

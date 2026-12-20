@@ -70,8 +70,8 @@ def _find_audio_player(rate: int, sink: str = "") -> list[str] | None:
             "--format=s16le",
             f"--rate={rate}",
             "--channels=1",
-            "--client-name=Skydive Ubuntu",
-            "--stream-name=Skydive Voice",
+            "--client-name=TuxDive",
+            "--stream-name=TuxDive Voice",
         ]
     if shutil.which("aplay"):
         return ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw", "-"]

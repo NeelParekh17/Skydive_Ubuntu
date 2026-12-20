@@ -21,7 +21,7 @@ class PracticeSandboxWindow(QtWidgets.QWidget):
         super().__init__(parent)
         self._on_emit_overlay = on_emit_overlay
         self._clicks = 0
-        self.setWindowTitle("Skydive Practice Sandbox (Offline — Safe to Click)")
+        self.setWindowTitle("TuxDive Practice Sandbox (Offline — Safe to Click)")
         self.setStyleSheet(DARK_QSS)
         self.resize(620, 440)
 
@@ -34,7 +34,7 @@ class PracticeSandboxWindow(QtWidgets.QWidget):
         root.addWidget(hdr)
 
         sub = QtWidgets.QLabel(
-            "Try Skydive safely here with zero API key and zero risk to your real apps. "
+            "Try TuxDive safely here with zero API key and zero risk to your real apps. "
             "Say or type 'show numbers', 'click 1', or use Guide Preview below."
         )
         sub.setObjectName("Subtitle")

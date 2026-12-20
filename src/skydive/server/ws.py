@@ -1,4 +1,4 @@
-"""Local WebSocket Brain Server (`skydive serve`) with optional HMAC-SHA256 owner verification."""
+"""Local WebSocket Brain Server (`tuxdive serve`) with optional HMAC-SHA256 owner verification."""
 
 from __future__ import annotations
 
@@ -218,7 +218,7 @@ class BrainWebSocketServer:
         p = port or self.config.brain_port
         async with websockets.serve(self._handle_client, h, p):
             print(
-                f"Skydive Brain listening on ws://{h}:{p}/v1/session "
+                f"TuxDive Brain listening on ws://{h}:{p}/v1/session "
                 f"(provider={self.config.provider}, decider={self.config.decider})",
                 flush=True,
             )

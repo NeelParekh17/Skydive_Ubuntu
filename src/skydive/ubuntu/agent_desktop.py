@@ -1,6 +1,6 @@
 """Fast accessibility-tree backend powered by the `agent-desktop` CLI.
 
-When `agent-desktop` is installed on Ubuntu, Skydive observes interactive UI elements
+When `agent-desktop` is installed on Ubuntu, TuxDive observes interactive UI elements
 (with screen bounds, states, values, and sibling form labels) plus open popup menus
 and executes semantic actions via qualified `@<snapshot_id>:e<N>` refs.
 """
@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .apps import is_own_name
 from .atspi import window_origin_wayland
 from .env import is_wayland
 from ..types import ElementTable, UIElement
@@ -61,7 +62,7 @@ def supports_agent_desktop(os_release: str) -> bool:
     """False on Ubuntu older than 24.04 and systems based on it (Linux Mint 21, Pop!_OS 22.04, ...).
 
     agent-desktop supports Ubuntu 24.04 and later. On 22.04, reading a LibreOffice 7.3 window with it
-    crashes LibreOffice, so unsaved work could be lost. Skydive's own AT-SPI reader does not do that.
+    crashes LibreOffice, so unsaved work could be lost. TuxDive's own AT-SPI reader does not do that.
     """
     info = dict(re.findall(r"""^(\w+)=["']?([^"'\n]*)""", os_release, re.M))
     if info.get("ID") == "ubuntu" and (m := re.match(r"(\d+)\.(\d+)", info.get("VERSION_ID", ""))):
@@ -168,7 +169,7 @@ class AgentDesktopBridge:
             if isinstance(w, dict)
             and w.get("accessible", True)
             and not str(w.get("title") or "").startswith("Skydive Ubuntu")
-            and "skydive" not in str(w.get("app_name") or "").lower()
+            and not is_own_name(str(w.get("app_name") or ""))
         ]
 
     def has_pid(self, pid: int) -> bool:

@@ -25,7 +25,7 @@ class OnboardingWizard(QtWidgets.QDialog):
         self.config = config
         self._on_try_demo = on_try_demo
         self._on_open_sandbox = on_open_sandbox
-        self.setWindowTitle("Welcome to Skydive Ubuntu")
+        self.setWindowTitle("Welcome to TuxDive")
         self.setStyleSheet(DARK_QSS)
         self.resize(560, 440)
 
@@ -66,7 +66,7 @@ class OnboardingWizard(QtWidgets.QDialog):
         lay.addWidget(t)
 
         desc = QtWidgets.QLabel(
-            "Skydive Ubuntu is an open-source, model-agnostic voice and screen agent for Ubuntu Linux (X11 & GNOME Wayland).\n\n"
+            "TuxDive is an open-source, model-agnostic voice and screen agent for Ubuntu Linux (X11 & GNOME Wayland).\n\n"
             "• Works with any model: Antigravity (`agy`), ChatGPT/Codex CLI, Gemini, Claude, OpenAI, OpenRouter, DeepSeek, or local Ollama.\n"
             "• Four safe modes: Background (AT-SPI2, default), Guide (draws on screen, never clicks), Dry-run, and Drive.\n"
             "• Code-enforced SafetyGate & Privacy Shield: asks before sending, deleting, paying, closing, or running risky commands, and hides password managers automatically.\n"
@@ -148,7 +148,7 @@ class OnboardingWizard(QtWidgets.QDialog):
         if d.session_type == "wayland":
             input_line = (
                 f"Wayland Portal + GNOME Extension: "
-                f"{'Ready' if shell_ext.available(recheck=True) else 'Run `skydive setup wayland` for shortcuts & windows'}"
+                f"{'Ready' if shell_ext.available(recheck=True) else 'Run `tuxdive setup wayland` for shortcuts & windows'}"
             )
             stop_hint = "Press Ctrl+Shift+Esc at any time for an instant emergency stop."
         else:

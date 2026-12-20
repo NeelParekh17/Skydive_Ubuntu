@@ -37,7 +37,7 @@ def _find_codex_binary() -> str | None:
     return str(local) if local.is_file() else None
 
 
-# Codex is a coding agent of its own. Inside Skydive it must only plan: its own tools would read files behind
+# Codex is a coding agent of its own. Inside TuxDive it must only plan: its own tools would read files behind
 # the SafetyGate's back and cost time. Set as `-c` values because unknown ones are ignored by other versions.
 _TOOLS_OFF = (
     "shell_tool", "unified_exec", "apps", "plugins", "multi_agent", "browser_use", "computer_use", "image_generation",
@@ -52,7 +52,7 @@ def _split_prompt(messages: list[Message]) -> tuple[str, str]:
         rules.append("Answer directly from this conversation. You have no tools, and AGENTS.md instructions do not apply here.")
         return "\n\n".join(rules), "\n\n".join(f"[{m.role.upper()}]\n{m.content}" for m in messages if m.role != "system")
     rules.append(
-        "You have no tools. The plain text you reply with is read by a program, Skydive, on the user's computer. It "
+        "You have no tools. The plain text you reply with is read by a program, TuxDive, on the user's computer. It "
         "carries out the command lines you write, after its own safety checks, and shows you the result next turn. So "
         "writing a command line is how you act; never say that you cannot run commands here, and never announce what "
         "you are going to do. Any read-only file system, sandbox or approval rule mentioned to you concerns your own "

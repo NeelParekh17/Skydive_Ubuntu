@@ -53,7 +53,7 @@ def place_label(
 
 
 class CompanionOverlay(QtWidgets.QWidget):
-    """Full-screen transparent click-through overlay for the animated Skydive Companion & Guide ink."""
+    """Full-screen transparent click-through overlay for the animated TuxDive Companion & Guide ink."""
 
     SHAPE_TTL_S = 7.0
 
@@ -393,7 +393,7 @@ class AnswerCardWindow(QtWidgets.QWidget):
         lay.setSpacing(10)
 
         hdr = QtWidgets.QHBoxLayout()
-        title = QtWidgets.QLabel("Skydive Answer")
+        title = QtWidgets.QLabel("TuxDive Answer")
         title.setObjectName("Title")
         hdr.addWidget(title)
         hdr.addStretch()

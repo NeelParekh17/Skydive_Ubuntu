@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Skydive Ubuntu incorporates ideas and adapted MIT-licensed code patterns (including parts of the
+TuxDive incorporates ideas and adapted MIT-licensed code patterns (including parts of the
 line-based command grammar, instant-command matching, configuration helpers, and streaming provider
 adapters) derived from **Freefall** (`https://github.com/walidboulanouar/freefall`).
 

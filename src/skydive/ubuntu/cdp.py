@@ -1,6 +1,6 @@
 """Optional Chrome/Chromium/Electron CDP bridge (`browser_bridge = true`).
 
-Connects only to an isolated browser instance started by `skydive browser` on 127.0.0.1
+Connects only to an isolated browser instance started by `tuxdive browser` on 127.0.0.1
 (never touches your everyday browser profile). Extracts interactive DOM controls as `#N`
 elements and invokes click/type/focus/select directly without hijacking the mouse.
 """
@@ -116,7 +116,7 @@ def find_browser() -> str | None:
 
 
 def launch_browser(port: int = DEFAULT_PORT, url: str = "") -> tuple[bool, str]:
-    """Start an isolated Chromium-family browser with local DevTools enabled for Skydive."""
+    """Start an isolated Chromium-family browser with local DevTools enabled for TuxDive."""
     binary = find_browser()
     if not binary:
         return False, "no Chromium-based browser found (install google-chrome or chromium)"

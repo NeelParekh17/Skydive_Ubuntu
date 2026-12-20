@@ -86,6 +86,7 @@ jobs:
         run: |
           cd /
           "$HOME/.local/bin/skydive" --version
+          "$HOME/.local/bin/tuxdive" --version
           "$HOME/.local/bin/skydive" doctor --json > "$RUNNER_TEMP/doctor.json" || true
           python3 -m json.tool "$RUNNER_TEMP/doctor.json"
 
@@ -111,16 +112,16 @@ jobs:
           done
       - name: Install, upgrade and remove the .deb
         run: |
-          want="skydive $(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          want="tuxdive $(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
           sudo apt-get install -y ./dist/*.deb
           cd /
-          [ "$(skydive --version)" = "$want" ]
+          [ "$(tuxdive --version)" = "$want" ]
           sudo sed -i 's/^__version__ = .*/__version__ = "old"/' /opt/skydive-ubuntu/.venv/lib/python3*/site-packages/skydive/__init__.py
-          [ "$(skydive --version)" = "skydive old" ]
+          [ "$(tuxdive --version)" = "tuxdive old" ]
           sudo apt-get install -y --reinstall "$GITHUB_WORKSPACE"/dist/*.deb
-          [ "$(skydive --version)" = "$want" ]
+          [ "$(tuxdive --version)" = "$want" ]
           sudo apt-get purge -y skydive-ubuntu
-          [ ! -e /opt/skydive-ubuntu ] && ! command -v skydive
+          [ ! -e /opt/skydive-ubuntu ] && ! command -v skydive && ! command -v tuxdive
 
   secrets:
     name: leaked keys

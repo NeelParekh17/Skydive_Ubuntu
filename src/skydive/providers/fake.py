@@ -44,8 +44,8 @@ class FakeProvider:
 
             if "guide mode" in sys_text:
                 text = (
-                    'answer "## Skydive Ubuntu Guide Demo\\n1. Look at the highlighted center area.\\n'
-                    '2. In Guide mode, Skydive explains and draws on screen without ever clicking."\n'
+                    'answer "## TuxDive Guide Demo\\n1. Look at the highlighted center area.\\n'
+                    '2. In Guide mode, TuxDive explains and draws on screen without ever clicking."\n'
                     f'box {max(10, cx - 140)} {max(10, cy - 60)} 280 120 "Target area"\n'
                     f'step 1 {cx} {cy} "Start here"\n'
                     f'point {cx} {cy} "Demo pointer"\n'

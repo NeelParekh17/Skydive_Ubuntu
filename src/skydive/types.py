@@ -1,4 +1,4 @@
-"""Core domain data structures for Skydive Ubuntu."""
+"""Core domain data structures for TuxDive."""
 
 from __future__ import annotations
 

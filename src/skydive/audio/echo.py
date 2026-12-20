@@ -1,4 +1,4 @@
-"""Removes Skydive's own voice from the microphone, so that the user can talk over it.
+"""Removes TuxDive's own voice from the microphone, so that the user can talk over it.
 
 The sound server's echo cancellation also mutes the user while both talk, and lets the start of each reply through.
 This one only subtracts what the speakers are known to play: an adaptive filter learns the way from the speakers to
@@ -33,11 +33,11 @@ class EchoCanceller:
         self._played: deque[float] = deque([0.0] * PARTS, maxlen=PARTS)  # RMS of the last played blocks
         self._heard: deque[float] = deque(maxlen=200)  # RMS of the microphone as a part of that
         self.playing = False  # the speakers were on within the last PARTS blocks
-        self.user = False  # this frame holds more than Skydive's own voice
+        self.user = False  # this frame holds more than TuxDive's own voice
 
     @property
     def ready(self) -> bool:
-        """It has learned the room; until then the microphone cannot be trusted while Skydive speaks."""
+        """It has learned the room; until then the microphone cannot be trusted while TuxDive speaks."""
         return self._trained >= 10
 
     def _user_over_weak_echo(self, mic_rms: float) -> bool | None:

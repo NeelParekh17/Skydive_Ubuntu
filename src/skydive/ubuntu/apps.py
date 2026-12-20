@@ -32,7 +32,7 @@ def with_a11y_flags(argv: list[str]) -> list[str]:
 
 
 def launch(argv: list[str], *, cwd: str | Path | None = None) -> None:
-    """Start an app detached from Skydive, with its accessibility tree switched on."""
+    """Start an app detached from TuxDive, with its accessibility tree switched on."""
     subprocess.Popen(
         with_a11y_flags(argv),
         cwd=cwd,
@@ -189,7 +189,7 @@ def resolve_desktop_app(query: str, *, fuzzy: bool = True) -> DesktopApp | None:
 
 
 def _windows_wayland() -> list[RunningWindow]:
-    """Windows reported by Skydive's GNOME extension (empty without it)."""
+    """Windows reported by TuxDive's GNOME extension (empty without it)."""
     if not shell_ext.available():
         return []
     return [
@@ -308,12 +308,17 @@ def active_app_name() -> str:
     return ""
 
 
+def is_own_name(name: str) -> bool:
+    """The name of our own app: TuxDive, or Skydive as it was called before and still is inside the system."""
+    return any(own in name.lower() for own in ("tuxdive", "skydive"))
+
+
 def is_skydive_window(win: RunningWindow) -> bool:
-    return win.pid == os.getpid() or "skydive" in win.wm_class.lower()
+    return win.pid == os.getpid() or is_own_name(win.wm_class)
 
 
 def work_window(app: str = "") -> RunningWindow | None:
-    """The topmost window that isn't Skydive itself (optionally only of `app`)."""
+    """The topmost window that isn't TuxDive itself (optionally only of `app`)."""
     def norm(s: str) -> str:
         return re.sub(r"[^a-z0-9]", "", s.lower())  # "Google Chrome" == "google-chrome"
 
@@ -347,7 +352,7 @@ def _active_xid_x11() -> int:
 def list_override_popups() -> list[tuple[int, int, int, int, int]]:
     """Return viewable X11 override-redirect popup windows (e.g. Qt QMenu, dropdowns, context menus).
 
-    Returns `(xid, x, y, width, height)` tuples, excluding Skydive's own overlay/pill windows and
+    Returns `(xid, x, y, width, height)` tuples, excluding TuxDive's own overlay/pill windows and
     tiny helper or full-screen compositor windows.
     """
     if is_wayland():

@@ -1,4 +1,4 @@
-"""MCP server (`skydive mcp`) for Claude Code, Antigravity, Codex, and Cursor.
+"""MCP server (`tuxdive mcp`) for Claude Code, Antigravity, Codex, and Cursor.
 
 Exposes Ubuntu screen observation (including live JPEG screenshot via MCP ImageContent +
 AT-SPI2 interactive elements), window listing, safe command execution through SafetyGate,
@@ -88,7 +88,7 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
     mcp = FastMCP(
         "skydive-ubuntu",
         instructions=(
-            "Skydive Ubuntu controls the user's Ubuntu Linux desktop safely through a code-enforced "
+            "TuxDive controls the user's Ubuntu Linux desktop safely through a code-enforced "
             "SafetyGate. Start with `skydive_observe` to see the live screen and AT-SPI2 UI elements (#N). "
             "Default mode is `dry-run` (previews without clicking). Use `skydive_set_mode` to switch to "
             "`background` (AT-SPI2 element actions without moving the mouse), `guide` (read-only), or "
@@ -161,7 +161,7 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
 
     @mcp.tool()
     async def skydive_run_task(text: str, mode: str | None = None) -> str:
-        """Run a natural-language desktop task through Skydive's instant commands / planner and SafetyGate."""
+        """Run a natural-language desktop task through TuxDive's instant commands / planner and SafetyGate."""
         m = Mode.parse(mode) if mode else current_mode
         res = await agent.run(text, mode=m)
         return json.dumps(
@@ -183,7 +183,7 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
         mode: str | None = None,
         screenshot_after: bool = False,
     ) -> Any:
-        """Execute explicit Skydive command lines validated through SafetyGate.
+        """Execute explicit TuxDive command lines validated through SafetyGate.
 
         Pass `screenshot_after=True` to receive a fresh post-action JPEG screenshot in the same round-trip.
 
@@ -287,7 +287,7 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
 
     @mcp.tool()
     async def skydive_decide(question: str, target_description: str = "") -> str:
-        """Ask Skydive's risk decider whether a planned desktop action is irreversible or sensitive."""
+        """Ask TuxDive's risk decider whether a planned desktop action is irreversible or sensitive."""
         frame = agent.capturer.latest()
         dec = await agent.decider.assess_risk(question, target_desc=target_description, frame=frame)
         return json.dumps(
@@ -302,7 +302,7 @@ def create_mcp_server(config: Config | None = None, *, fake: bool = False) -> Fa
 
     @mcp.tool()
     async def skydive_set_mode(mode: str) -> str:
-        """Switch Skydive operating mode: 'dry-run' (safe default), 'background' (AT-SPI2), 'drive', or 'guide'."""
+        """Switch TuxDive operating mode: 'dry-run' (safe default), 'background' (AT-SPI2), 'drive', or 'guide'."""
         nonlocal current_mode
         current_mode = Mode.parse(mode)
         return json.dumps({"mode": current_mode.value})

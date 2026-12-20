@@ -1,7 +1,7 @@
 """Screen and input on Wayland through the XDG desktop portals (ScreenCast + RemoteDesktop).
 
 Runs as its own process under Ubuntu's /usr/bin/python3, because PyGObject and GStreamer come from apt and
-are not in Skydive's virtual environment. Only the standard library and `gi` may be imported here.
+are not in TuxDive's virtual environment. Only the standard library and `gi` may be imported here.
 
 Protocol: one JSON request per line on stdin, one JSON reply per line on stdout. A reply with "bytes": N is
 followed by N raw bytes (an RGB picture). The first line says whether the session could be opened.
@@ -209,7 +209,7 @@ def main():
         out.write(json.dumps(obj).encode() + b"\n" + raw)
         out.flush()
 
-    # While the question is open nothing reads stdin, so the end of Skydive has to be noticed another way
+    # While the question is open nothing reads stdin, so the end of TuxDive has to be noticed another way
     parent = os.getppid()
 
     def watch_parent():

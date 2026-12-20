@@ -1,7 +1,7 @@
-"""Client for Skydive's small GNOME Shell extension, which Wayland needs for windows and shortcuts.
+"""Client for TuxDive's small GNOME Shell extension, which Wayland needs for windows and shortcuts.
 
-It is installed by `skydive setup wayland`. Without it Skydive still sees the screen and can click and type,
-but cannot tell windows apart, and the talk shortcut works only while a Skydive window is in front.
+It is installed by `tuxdive setup wayland`. Without it TuxDive still sees the screen and can click and type,
+but cannot tell windows apart, and the talk shortcut works only while a TuxDive window is in front.
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ def accelerator(keys: list[str]) -> str:
 
 class KeyGrabs:
     """Global shortcuts through the extension. A helper process holds the keys, so the extension gives them
-    back when Skydive ends for any reason."""
+    back when TuxDive ends for any reason."""
 
     def __init__(self, on_key: Callable[[str, bool], None], on_mouse: Callable[[int, int], None]):
         self._on_key = on_key  # (name, pressed)

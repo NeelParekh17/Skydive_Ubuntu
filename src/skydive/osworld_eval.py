@@ -1,6 +1,6 @@
 """OSWorld-compatible & fixed 20-task Ubuntu desktop evaluation harness.
 
-Runs either Skydive's self-contained 20-task suite (`src/skydive/benchmarks/ubuntu_20_tasks.json`) or
+Runs either TuxDive's self-contained 20-task suite (`src/skydive/benchmarks/ubuntu_20_tasks.json`) or
 external OSWorld JSON task files (`--osworld <file_or_dir>`) against any live provider
 (`agy:gemini-helium`, `chatgpt:default`, `gemini:...`, `ollama:...`, etc.).
 

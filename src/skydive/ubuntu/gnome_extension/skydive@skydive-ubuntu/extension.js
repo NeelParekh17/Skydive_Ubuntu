@@ -1,4 +1,4 @@
-// Wayland keeps window lists, focus changes and global shortcuts away from apps. This extension offers Skydive
+// Wayland keeps window lists, focus changes and global shortcuts away from apps. This extension offers TuxDive
 // exactly those, on the user's own session bus, and nothing else: no screen contents, no typed keys. It can put
 // text on the clipboard (for letters that are not on the keyboard) but never hands clipboard contents out.
 import Clutter from 'gi://Clutter';

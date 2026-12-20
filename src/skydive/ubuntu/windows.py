@@ -1,6 +1,6 @@
 """Name, find and close windows.
 
-Every window gets a short id (W1, W2, ...) that stays the same while Skydive runs. The model is shown
+Every window gets a short id (W1, W2, ...) that stays the same while TuxDive runs. The model is shown
 the ids, so it never has to pick a window by a title that may look like another one. Spoken names go
 through `find_windows`, which returns every equally good match: callers decide whether a tie is
 harmless (switching to some terminal) or not (closing one).
@@ -32,7 +32,7 @@ _ids: dict[tuple[int, int], int] = {}
 
 
 def user_windows() -> list[RunningWindow]:
-    """Windows the user works with, topmost first (not Skydive itself, not the desktop icons)."""
+    """Windows the user works with, topmost first (not TuxDive itself, not the desktop icons)."""
     return [
         w
         for w in apps.list_running_windows()

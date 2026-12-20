@@ -1,12 +1,12 @@
-"""Finds out whether there is a new version of Skydive, and installs it.
+"""Finds out whether there is a new version of TuxDive, and installs it.
 
 Once a day the app asks GitHub for the number of the latest release. The request holds nothing about the user or the
 computer, not even the installed version (GitHub sees the IP address, as with any web page); `check_updates = false`
 turns it off. Nothing is downloaded or installed until the user says so.
 
-How it is installed depends on how Skydive got here:
+How it is installed depends on how TuxDive got here:
 - the .deb: download, compare with SHA256SUMS, and let apt install it after Ubuntu's own password window
-- a git checkout (also made by get-skydive.sh): move it to the new release, unless the user has changed the code
+- a git checkout (also made by get-tuxdive.sh): move it to the new release, unless the user has changed the code
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import httpx
 from . import __version__
 from .config import data_dir
 
-REPO = "NeelParekh17/Skydive_Ubuntu"
+REPO = "NeelParekh17/TuxDive"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 DOWNLOADS = f"https://github.com/{REPO}/releases/download"
 DEB_HOME = Path("/opt/skydive-ubuntu")
@@ -195,7 +195,7 @@ def _install_deb(version: str, progress: Callable[[str], None]) -> None:
             raise UpdateError("The download does not match its checksum, so it was not installed. Try again later.")
         progress("Enter your password to install it. This can take a few minutes…")
         root = ["pkexec"] if shutil.which("pkexec") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else ["sudo"]
-        with open(Path(tmp) / "log", "w+", errors="replace") as log:  # no pipe: closing Skydive must not break apt
+        with open(Path(tmp) / "log", "w+", errors="replace") as log:  # no pipe: closing TuxDive must not break apt
             res = subprocess.run(
                 [*root, "/bin/sh", "-c", _INSTALL_DEB, "skydive-update", str(deb), want],
                 stdout=log,

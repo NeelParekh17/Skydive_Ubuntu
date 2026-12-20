@@ -1,4 +1,4 @@
-"""Minimal, serene native Ubuntu desktop window for Skydive Ubuntu.
+"""Minimal, serene native Ubuntu desktop window for TuxDive.
 
 Designed for calm focus:
 - Collapsible history sidebar (hidden by default)
@@ -341,7 +341,7 @@ class MessageBubble(QtWidgets.QWidget):
 
 
 class SkydiveMainWindow(QtWidgets.QMainWindow):
-    """Minimal, distraction-free desktop window for Skydive Ubuntu."""
+    """Minimal, distraction-free desktop window for TuxDive."""
 
     def __init__(
         self,
@@ -381,7 +381,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
         self.mic_idle_text = ""
         self._mode_key: str = self._valid_mode(config.default_mode)
 
-        self.setWindowTitle("Skydive")
+        self.setWindowTitle("TuxDive")
         self.setWindowIcon(make_app_icon())
         self.setStyleSheet(APP_WINDOW_QSS)
         self.resize(900, 640)
@@ -675,8 +675,8 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
     def _update_hint(self) -> None:
         shortcut = self.config.talk_shortcut.replace("+", " + ").title()
         if self.config.hands_free:
-            self.lbl_hint.setText(f'Say "Hey Skydive"  ·  {stop_shortcut()} to stop')
-            self.btn_mic.setToolTip('Voice (or say "Hey Skydive")')
+            self.lbl_hint.setText(f'Say "Hey TuxDive"  ·  {stop_shortcut()} to stop')
+            self.btn_mic.setToolTip('Voice (or say "Hey TuxDive")')
         else:
             self.lbl_hint.setText(f"Hold {shortcut} to speak  ·  {stop_shortcut()} to stop")
             self.btn_mic.setToolTip(f"Speak (or hold {shortcut})")
@@ -880,7 +880,7 @@ class SkydiveMainWindow(QtWidgets.QMainWindow):
     def show_system_notice(self, text: str) -> None:
         if not self.current_thread.messages:
             self._clear_canvas()
-        bubble = MessageBubble("assistant", text, model="Skydive", mode="system")
+        bubble = MessageBubble("assistant", text, model="TuxDive", mode="system")
         self.chat_lay.insertWidget(self.chat_lay.count() - 1, bubble)
         self._scroll_to_bottom()
 

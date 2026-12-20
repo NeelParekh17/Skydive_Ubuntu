@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to **Skydive Ubuntu** are documented in this file.
+All notable changes to **TuxDive** (called Skydive Ubuntu up to 0.2.3) are documented in this file.
+
+## [Unreleased]
+
+### Changed
+- **Skydive Ubuntu is now called TuxDive.** There is a new `tuxdive` command and a new wake phrase, "Hey TuxDive". `skydive` and "Hey Skydive" still work. The package (`skydive-ubuntu`), the settings folder, saved keys, `SKYDIVE_*` variables and the `skydive_*` MCP tools keep their names, so updates work as before and nothing is lost. With a source checkout, run `./scripts/install.sh` once to get the `tuxdive` command.
 
 ## [0.2.3] - 2026-12-20
 

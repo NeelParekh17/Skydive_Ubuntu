@@ -1,4 +1,4 @@
-"""Native Ubuntu Desktop Application (`skydive gui`):
+"""Native Ubuntu Desktop Application (`tuxdive gui`):
 ChatGPT/Gemini-style Main Window + Compact Floating Popover + GNOME System Tray +
 Transparent Click-Through Companion & Guide Overlay + Global Ctrl+Space Push-to-Talk.
 """
@@ -51,7 +51,7 @@ HOLD_REPLY_S = 8.0  # a reply waits this long for the user to finish talking
 
 
 def play_chime() -> None:
-    """Short sound: Skydive heard its name and is listening."""
+    """Short sound: TuxDive heard its name and is listening."""
     try:
         subprocess.Popen(
             ["paplay", "--volume=40000", "/usr/share/sounds/freedesktop/stereo/message.oga"],
@@ -95,7 +95,7 @@ class SkydiveDesktopApp:
         self.fake = fake
         self.compact = compact
         self.qt_app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["skydive-ubuntu"])
-        self.qt_app.setApplicationName("Skydive Ubuntu")
+        self.qt_app.setApplicationName("TuxDive")
         self.qt_app.setDesktopFileName("skydive-ubuntu")  # Wayland's name for our windows
         self.qt_app.setQuitOnLastWindowClosed(False)
         self.qt_app.setStyleSheet(DARK_QSS)
@@ -220,7 +220,7 @@ class SkydiveDesktopApp:
         # GNOME System Tray (ubuntu-appindicators)
         stop_hint = stop_shortcut()
         self.tray = QtWidgets.QSystemTrayIcon(make_app_icon(), self.qt_app)
-        self.tray.setToolTip(f"Skydive Ubuntu — Click to open, Hold {config.talk_shortcut} to talk, {stop_hint} to stop")
+        self.tray.setToolTip(f"TuxDive — Click to open, Hold {config.talk_shortcut} to talk, {stop_hint} to stop")
         self.tray.activated.connect(self._tray_activated)
         self._build_tray_menu()
         self.tray.show()
@@ -249,7 +249,7 @@ class SkydiveDesktopApp:
     def _build_tray_menu(self) -> None:
         stop_hint = stop_shortcut()
         menu = QtWidgets.QMenu()
-        act_main = menu.addAction("Open Skydive")
+        act_main = menu.addAction("Open TuxDive")
         act_main.triggered.connect(self.show_main_window)
         act_pop = menu.addAction("Compact Bar")
         act_pop.triggered.connect(self.show_compact_popover)
@@ -267,7 +267,7 @@ class SkydiveDesktopApp:
         act_set = menu.addAction("Settings…")
         act_set.triggered.connect(self.open_settings)
         menu.addSeparator()
-        self.act_update = menu.addAction("Update Skydive…")
+        self.act_update = menu.addAction("Update TuxDive…")
         self.act_update.triggered.connect(self.install_update)
         self.act_update.setVisible(False)
         act_quit = menu.addAction("Quit")
@@ -361,7 +361,7 @@ class SkydiveDesktopApp:
         self.answer_card.hide()
 
     def _handle_say(self, text: str) -> None:
-        self.bridge.log_added.emit(f"Skydive: {text}")
+        self.bridge.log_added.emit(f"TuxDive: {text}")
         self._said = text
 
     def _task_begins(self) -> None:
@@ -568,7 +568,7 @@ class SkydiveDesktopApp:
                 "so that room audio never leaves it."
             )
         for win in (self.main_window, self.popover):
-            win.mic_idle_text = "● Say “Hey Skydive”" if on else ("● Talk" if win is self.main_window else "Mic")
+            win.mic_idle_text = "● Say “Hey TuxDive”" if on else ("● Talk" if win is self.main_window else "Mic")
             win.set_mic_active(False)
         if on:
             self._start_listener()
@@ -579,7 +579,7 @@ class SkydiveDesktopApp:
         barge_in = playback is not None
 
         def muted() -> bool:
-            """Not listening to itself: without knowing what the speakers play, it is deaf while Skydive speaks."""
+            """Not listening to itself: without knowing what the speakers play, it is deaf while TuxDive speaks."""
             return self.mic.is_recording or (self.speaker.speaking and not barge_in)
 
         def transcribe(pcm: bytes, rate: int) -> str:
@@ -601,7 +601,7 @@ class SkydiveDesktopApp:
             own_speech=lambda: self.speaker.text if self.speaker.speaking else "",
             own_audible=lambda: self.speaker.audible,
             playback=playback,
-            echo_cancel=True,  # for StopSpotter; the listener removes Skydive's voice itself, see audio/echo.py
+            echo_cancel=True,  # for StopSpotter; the listener removes TuxDive's voice itself, see audio/echo.py
             use_cancelled=False,
         )
         self.listener.start()
@@ -615,7 +615,7 @@ class SkydiveDesktopApp:
         self.speaker.sink = self.listener.echo_cancel_sink
         if self.config.barge_in and not barge_in:
             self.main_window.show_system_notice(
-                "Talking over Skydive is off: it needs `parecord` (sudo apt install pulseaudio-utils)."
+                "Talking over TuxDive is off: it needs `parecord` (sudo apt install pulseaudio-utils)."
             )
 
     def _takes_next(self) -> bool:
@@ -643,7 +643,7 @@ class SkydiveDesktopApp:
         lst = self.listener
         if lst is None or not (self.voice.armed_until or self.voice.follow_until):
             return
-        if self.speaker.speaking:  # the wait starts after Skydive's own words
+        if self.speaker.speaking:  # the wait starts after TuxDive's own words
             if self.voice.armed_until:
                 self.voice.arm()
             if self.voice.follow_until:
@@ -667,7 +667,7 @@ class SkydiveDesktopApp:
             self._voice_command(held, 0.0)
         elif not self._running:
             on = self.listener is not None and self.config.hands_free
-            self._ui_state(CompanionState.IDLE, "Say “Hey Skydive” to continue" if on else "Ready")
+            self._ui_state(CompanionState.IDLE, "Say “Hey TuxDive” to continue" if on else "Ready")
         if self._one_shot:
             self._stop_listener()
 
@@ -688,7 +688,7 @@ class SkydiveDesktopApp:
         self._note_voice(action, text, stt_ms)
         if action in {"ignore", "quiet"}:
             self.speaker.resume()
-            return  # not for Skydive: dropped, never logged
+            return  # not for TuxDive: dropped, never logged
         if not self._one_shot and screen_locked():
             self.voice.disarm()
             self._ui_voice_timeout("")
@@ -914,7 +914,7 @@ class SkydiveDesktopApp:
         if follow:
             self.voice.follow(self.config.follow_up_seconds)
         if hands_free and asks_user(reply):
-            self.voice.arm()  # Skydive asked something: the answer needs no wake phrase
+            self.voice.arm()  # TuxDive asked something: the answer needs no wake phrase
             self._show_armed("Listening for your answer…")
         elif follow:
             self._show_armed("Listening for your next request…")
@@ -993,7 +993,7 @@ class SkydiveDesktopApp:
         self.main_window.show_update(f"Version {version} is available.")
         if not self._update_told and not self.main_window.isVisible():
             self._update_told = True
-            self.tray.showMessage("Skydive Ubuntu", f"Version {version} is available. Update it from this icon's menu.")
+            self.tray.showMessage("TuxDive", f"Version {version} is available. Update it from this icon's menu.")
 
     def _postpone_update(self) -> None:
         updater.postpone(self._new_version)
@@ -1006,7 +1006,7 @@ class SkydiveDesktopApp:
         if not self.main_window.isVisible():
             self.show_main_window()  # the progress is shown there
         if self._running:
-            self.main_window.show_update("Skydive is busy. Stop the task or let it finish, then update.")
+            self.main_window.show_update("TuxDive is busy. Stop the task or let it finish, then update.")
             return
         self._updating = True
         version = self._new_version

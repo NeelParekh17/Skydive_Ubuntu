@@ -245,7 +245,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 
 
 def make_app_icon(color_hex: str = "#F97316", size: int = 64) -> QtGui.QIcon:
-    """Render a refined minimal geometric Skydive mark."""
+    """Render a refined minimal geometric TuxDive mark."""
     pm = QtGui.QPixmap(size, size)
     pm.fill(QtGui.QColor(0, 0, 0, 0))
     p = QtGui.QPainter(pm)

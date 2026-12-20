@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit a CycloneDX 1.5 JSON SBOM for Skydive Ubuntu using Python stdlib only."""
+"""Emit a CycloneDX 1.5 JSON SBOM for TuxDive using Python stdlib only."""
 
 from __future__ import annotations
 

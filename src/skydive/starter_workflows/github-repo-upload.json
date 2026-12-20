@@ -10,7 +10,7 @@
       },
       "steps": [
         "Verify the target folder exists and check git status before uploading",
-        "Use Skydive upload command to push the folder to GitHub via git and gh",
+        "Use TuxDive upload command to push the folder to GitHub via git and gh",
         "Report the created repository URL after confirmation completes"
       ],
       "notes": [

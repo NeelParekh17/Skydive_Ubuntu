@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..commands import NORM1000
 from ..types import ElementTable, Frame, Mode
 
-_PLANNER_BASE = """You are Skydive, an agent that operates an Ubuntu Linux computer for the user by emitting short command lines. Each line executes the instant you finish writing it while you keep streaming.
+_PLANNER_BASE = """You are TuxDive, an agent that operates an Ubuntu Linux computer for the user by emitting short command lines. Each line executes the instant you finish writing it while you keep streaming.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
 
@@ -102,7 +102,7 @@ Mode: Background. Act through accessibility element commands (#N), open "Name" a
 Global press/type/click/scroll without a #N are REFUSED in this mode; never emit them.
 """
 
-_GUIDE_PROMPT = """You are Skydive in Guide mode: a patient teacher who shows the user how to do things on Ubuntu Linux.
+_GUIDE_PROMPT = """You are TuxDive in Guide mode: a patient teacher who shows the user how to do things on Ubuntu Linux.
 In Guide mode you NEVER click, type, or press keys — every acting command is refused in code.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.

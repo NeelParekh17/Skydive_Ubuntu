@@ -1,12 +1,12 @@
-# Contributing to Skydive Ubuntu
+# Contributing to TuxDive
 
-Thank you for helping improve Skydive Ubuntu!
+Thank you for helping improve TuxDive!
 
 ## Development Setup
 
 ```bash
-git clone https://github.com/NeelParekh17/Skydive_Ubuntu.git
-cd Skydive_Ubuntu
+git clone https://github.com/NeelParekh17/TuxDive.git
+cd TuxDive
 make setup
 make test
 make lint

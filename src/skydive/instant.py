@@ -30,7 +30,7 @@ MAX_NOTCHES = 30
 PAGE_FRACTION = 0.85
 
 _POLITE = re.compile(
-    r"^(?:(?:please|hey|hi|hello|ok|okay|skydive|now|just|can\s+you|could\s+you|would\s+you)(?:[,.!]\s*|\s+))+",
+    r"^(?:(?:please|hey|hi|hello|ok|okay|tuxdive|skydive|now|just|can\s+you|could\s+you|would\s+you)(?:[,.!]\s*|\s+))+",
     re.I,
 )
 _GO_TO = r"(?:open(?:\s+up)?|go\s+to|navigate\s+to|visit|launch|load)"
@@ -471,7 +471,7 @@ def intent_to_command_line(
     pointer: tuple[int, int],
     frame_size: tuple[int, int],
 ) -> str:
-    """Turn a matched Intent into a canonical Skydive command line."""
+    """Turn a matched Intent into a canonical TuxDive command line."""
     px, py = pointer
     w, h = frame_size
     cx = max(0, min(w - 1, px)) if w > 0 else max(0, px)

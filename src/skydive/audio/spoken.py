@@ -1,4 +1,4 @@
-"""Turns the result of a task into the one short sentence Skydive says out loud ("" = stay quiet)."""
+"""Turns the result of a task into the one short sentence TuxDive says out loud ("" = stay quiet)."""
 
 from __future__ import annotations
 

@@ -3,11 +3,11 @@
 Run the built-in benchmarks on your own Ubuntu machine at any time:
 
 ```bash
-skydive bench                                                    # Local latency & safety micro-benchmarks
-skydive bench --json                                             # Machine-readable JSON output
-skydive bench --fake --json                                      # Headless / CI mode
-skydive bench --suite ubuntu20 --provider chatgpt:default --json # Fixed 20-task OSWorld-format Ubuntu suite
-skydive bench --osworld path/to/osworld/examples/os/ --provider agy:gemini-helium --json
+tuxdive bench                                                    # Local latency & safety micro-benchmarks
+tuxdive bench --json                                             # Machine-readable JSON output
+tuxdive bench --fake --json                                      # Headless / CI mode
+tuxdive bench --suite ubuntu20 --provider chatgpt:default --json # Fixed 20-task OSWorld-format Ubuntu suite
+tuxdive bench --osworld path/to/osworld/examples/os/ --provider agy:gemini-helium --json
 ```
 
 ---
@@ -44,8 +44,8 @@ addressed afterwards, but could not be measured again because the account's usag
 `~/.codex/AGENTS.md` with instructions about desktop control is still read by Codex and can mislead it.
 
 Notes:
-- External OSWorld JSON adapter (`skydive bench --osworld <dir>`) was also verified live against a 3-task directory using official OSWorld schema keys (`vm_command_line` + `check_include_exclude`, `vm_file` + `exact_match`, and `infeasible`), passing **3/3 (100.0%)** (median `15.6 s`).
-- **Scope note**: These scores measure Skydive's self-contained 20-task OSWorld-format Ubuntu suite and OSWorld JSON adapter rather than the full 369-task VM-based OSWorld-Verified leaderboard (which requires multi-GB QEMU/VirtualBox VM snapshots). You can point `skydive bench --osworld <path>` at official OSWorld JSON task directories directly.
+- External OSWorld JSON adapter (`tuxdive bench --osworld <dir>`) was also verified live against a 3-task directory using official OSWorld schema keys (`vm_command_line` + `check_include_exclude`, `vm_file` + `exact_match`, and `infeasible`), passing **3/3 (100.0%)** (median `15.6 s`).
+- **Scope note**: These scores measure TuxDive's self-contained 20-task OSWorld-format Ubuntu suite and OSWorld JSON adapter rather than the full 369-task VM-based OSWorld-Verified leaderboard (which requires multi-GB QEMU/VirtualBox VM snapshots). You can point `tuxdive bench --osworld <path>` at official OSWorld JSON task directories directly.
 
 ---
 
@@ -79,7 +79,7 @@ Measured live on **AMD Ryzen 7 6800H** (`CUDA_VISIBLE_DEVICES=""` for CPU-only r
 
 ## 3. Desktop Primitives, Chrome CDP, Grounding & Safety Micro-Benchmarks
 
-Measured directly with `skydive bench --json` and live component harnesses on Ubuntu 24.04.4 LTS:
+Measured directly with `tuxdive bench --json` and live component harnesses on Ubuntu 24.04.4 LTS:
 
 | Metric | Result | Notes |
 |---|---:|---|
@@ -89,7 +89,7 @@ Measured directly with `skydive bench --json` and live component harnesses on Ub
 | **Privacy Shield blackout** (1280×720 frame) | **5.48 ms** | Verified KeePassXC pixels blacked out `(0,0,0)` |
 | **Last check before a click** | **6.78 ms** | Verified live on shifting GTK4 Wayland window (`0` clicks leaked) |
 | **Live X11 screen capture (`mss` + JPEG)** | **55.3 ms** median (56.4 ms p95) | 1920×1080 → 1280×720 JPEG |
-| **Live physical GNOME Wayland capture (PipeWire)** | **53.4 ms** median | Physical `1920×1080@144Hz` monitor → `1280×720` JPEG (`skydive bench --json`) |
+| **Live physical GNOME Wayland capture (PipeWire)** | **53.4 ms** median | Physical `1920×1080@144Hz` monitor → `1280×720` JPEG (`tuxdive bench --json`) |
 | **Physical GNOME Wayland silent reconnect (`restore_token`)** | **168 ms** | Measured on a physical Ubuntu 24.04 GNOME 46 Wayland login, with a permission given to the same program |
 | **Live Chrome CDP DOM snapshot** | **49.5 ms** | Live Google Chrome DOM `#N` extraction (passwords redacted) |
 | **Live Chrome CDP actions (`type` / `select` / `press`)** | **2.8–3.5 ms** per action | Direct DOM manipulation without moving cursor |
@@ -109,7 +109,7 @@ Generated speech is clearer than real people, so expect lower results in daily u
 
 | | Quiet | People talking, 15 dB below the speaker | People talking, 8 dB below |
 |---|---|---|---|
-| "Hey Skydive" heard and acted on | 216 / 216 | 215 / 216 | 211 / 216 |
+| "Hey Skydive" (the name then) heard and acted on | 216 / 216 | 215 / 216 | 211 / 216 |
 | Important details right | 206 / 216 | 190 / 216 | 170 / 216 |
 | Median wait until the request counts as finished | 0.78 s | 0.82 s | 0.84 s |
 

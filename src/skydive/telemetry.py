@@ -1,4 +1,4 @@
-"""Six-clock latency telemetry logged to local JSONL and replayable via `skydive replay`."""
+"""Six-clock latency telemetry logged to local JSONL and replayable via `tuxdive replay`."""
 
 from __future__ import annotations
 
