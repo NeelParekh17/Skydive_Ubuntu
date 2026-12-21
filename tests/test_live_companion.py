@@ -228,3 +228,39 @@ def test_drag_resize_and_reopen(app, tmp_path, monkeypatch):
     assert panel.geometry() == chosen
     assert prefs.value("position") == chosen.topLeft()
     assert prefs.value("pill") == chosen.size()
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_finished_task_removes_cursor_and_click_effects(app, ok):
+    from skydive.types import CompanionState
+
+    overlay = app.overlay
+    app._ui_state(CompanionState.WORKING, "Clicking")
+    overlay.move_companion(400, 300, "click left")
+    overlay._tick()
+    assert overlay.isVisible() and overlay._trail and overlay._pulse
+    app._ui_run_finished(ok, "Done" if ok else "Stopped", "")
+    overlay._tick()
+    assert not overlay.isVisible() and not overlay._visible_companion
+    assert not overlay._trail and overlay._pulse is None and not overlay._label
+    overlay.move_companion(180, 100)
+    assert overlay.isVisible()
+
+
+def test_follow_up_preserves_guide_but_not_cursor(app):
+    from skydive.types import CompanionState, OverlayShape
+
+    overlay = app.overlay
+    marker = OverlayShape(kind="number", x=200, y=200, keep=True)
+    overlay.add_shape(marker)
+    overlay.move_companion(400, 300)
+    app._ui_state(CompanionState.DONE, "Done")
+    assert not overlay._visible_companion
+    app.config.hands_free = True
+    app.listener = object()
+    try:
+        app._ui_run_finished(True, "Done", "Which tab?")
+        assert app.voice.armed and not overlay._visible_companion
+        assert overlay.isVisible() and overlay._shapes == [marker]
+    finally:
+        app.listener = None

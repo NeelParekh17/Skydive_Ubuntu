@@ -117,9 +117,21 @@ class CompanionOverlay(QtWidgets.QWidget):
 
     def set_companion_state(self, state: CompanionState, detail: str = "") -> None:
         self._state = state
+        if state in (CompanionState.IDLE, CompanionState.DONE, CompanionState.ERROR):
+            # Guide annotations have their own lifetime, independent of the cursor.
+            self._visible_companion = False
+            self._label = ""
+            self._pulse = None
+            self._trail.clear()
+            self._cur_x, self._cur_y = self._target_x, self._target_y
+            if not self._shapes:
+                self.hide()
+            else:
+                self.update()
+            return
         self._label = detail[:70]
-        self._visible_companion = state != CompanionState.IDLE or bool(self._shapes)
-        if self._visible_companion and not self.isVisible():
+        self._visible_companion = True
+        if not self.isVisible():
             self._fit_screen()
             self.show()
         self.update()

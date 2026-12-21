@@ -775,13 +775,14 @@ class SkydiveDesktopApp:
         elif (held := self.voice.expired()) is not None:
             self.bridge.voice_timeout.emit(held)
 
-    def _show_armed(self, detail: str = "Listening…") -> None:
+    def _show_armed(self, detail: str = "Listening…", *, show_cursor: bool = True) -> None:
         self.popover.follow()
         self.popover.set_mic_active(True)
         self.main_window.set_mic_active(True)
-        px, py = self.agent.executor.pointer_position()
-        self.overlay.move_companion(px, py, "Listening…")
-        self._ui_state(CompanionState.LISTENING, detail)
+        if show_cursor:
+            px, py = self.agent.executor.pointer_position()
+            self.overlay.move_companion(px, py, "Listening…")
+        self._ui_state(CompanionState.LISTENING, detail, show_cursor=show_cursor)
 
     def _ui_voice_timeout(self, held: str) -> None:
         self.popover.set_mic_active(False)
@@ -1014,7 +1015,7 @@ class SkydiveDesktopApp:
             self.submit_task(text, self._current_mode)
         self._spoken_task = self._running
 
-    def _ui_state(self, state: CompanionState, detail: str) -> None:
+    def _ui_state(self, state: CompanionState, detail: str, *, show_cursor: bool = True) -> None:
         if self._running and detail and state == CompanionState.WORKING:
             self._progress = detail
         if self.agent.hold.manual.is_set() and state not in (CompanionState.LISTENING, CompanionState.ERROR):
@@ -1022,7 +1023,8 @@ class SkydiveDesktopApp:
         else:
             self.popover.set_state(state, detail)
         self.main_window.set_state(state, detail)
-        self.overlay.set_companion_state(state, detail)
+        if show_cursor:
+            self.overlay.set_companion_state(state, detail)
         self.tray.setIcon(make_app_icon(STATE_COLORS.get(state, "#F97316") if state != CompanionState.IDLE else "#F97316"))
 
     def _ui_step_added(self, step) -> None:
@@ -1051,6 +1053,7 @@ class SkydiveDesktopApp:
             self._speak_when_quiet(f"{reason[:280]} {ASK}", force=True, still=lambda: self.confirm_pill.waiting)
 
     def _ui_run_finished(self, ok: bool, summary: str, answer_text: str) -> None:
+        self.overlay.set_companion_state(CompanionState.IDLE)
         chat_reply = self._chatting
         self._running = self._chatting = False
         self.agent.hold.editing.clear()
@@ -1094,11 +1097,12 @@ class SkydiveDesktopApp:
         follow = hands_free and was_voice and self.config.follow_up_seconds > 0
         if follow:
             self.voice.follow(self.config.follow_up_seconds)
+        # Passive follow-up keeps the mic indicators without restoring the task cursor.
         if hands_free and asks_user(reply):
-            self.voice.arm()  # TuxDive asked something: the answer needs no wake phrase
-            self._show_armed("Listening for your answer…")
+            self.voice.arm()
+            self._show_armed("Listening for your answer…", show_cursor=False)
         elif follow:
-            self._show_armed("Listening for your next request…")
+            self._show_armed("Listening for your next request…", show_cursor=False)
 
     def open_settings(self) -> None:
         parent = self.main_window if self.main_window.isVisible() else self.popover
