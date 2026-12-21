@@ -188,6 +188,7 @@ class SkydiveDesktopApp:
         self.bridge.overlay_shape.connect(self._ui_overlay_shape)
         self.bridge.companion_move.connect(self.overlay.move_companion)
         self.bridge.voice_level.connect(self.overlay.set_voice_level)
+        self.bridge.voice_level.connect(self.popover.set_level)
         self.bridge.run_finished.connect(self._ui_run_finished)
         self.bridge.confirm_requested.connect(self._ui_confirm_request)
         self.bridge.hide_overlay_req.connect(self._ui_hide_overlay)
@@ -283,7 +284,7 @@ class SkydiveDesktopApp:
         if self._quitting:
             return False
         if threading.current_thread() is threading.main_thread():
-            drawn = self.overlay.set_capture_hidden(hidden)
+            drawn = self.overlay.set_capture_hidden(hidden) | self.popover.set_capture_hidden(hidden)
             self.qt_app.processEvents()
             return drawn
         done = threading.Event()
@@ -297,7 +298,7 @@ class SkydiveDesktopApp:
     def _ui_hide_overlay(self, hidden: bool, reply: tuple[threading.Event, list[bool]]) -> None:
         done, drawn_out = reply
         try:
-            drawn_out.append(self.overlay.set_capture_hidden(hidden))
+            drawn_out.append(self.overlay.set_capture_hidden(hidden) | self.popover.set_capture_hidden(hidden))
             self.qt_app.processEvents()
         finally:
             done.set()
@@ -438,6 +439,8 @@ class SkydiveDesktopApp:
         self.popover.refresh_config(self.config)
 
     def _on_user_takeover(self, reason: str) -> None:
+        if self.agent.hold.manual.is_set():
+            return  # dispatch is already blocked while editing the correction
         if self.agent.executor.admin_running:
             return  # typing the sudo password; Esc twice still stops
         if self._running and self._current_mode == Mode.DRIVE:
@@ -528,7 +531,8 @@ class SkydiveDesktopApp:
                 self.confirm_pill.answer(False)
             if intent == "pause":
                 self.agent.hold.manual.set()
-                self._ui_state(CompanionState.WORKING, "Paused")
+                self.popover.pause.setText("Resume")
+                self.popover.show_progress("Paused")
                 return True
             if intent == "resume":
                 if not self.agent.hold.manual.is_set():
@@ -538,6 +542,7 @@ class SkydiveDesktopApp:
                 text = "Keep the existing goal and add this step: " + value
             self.agent.steer(text)
             self.agent.hold.manual.clear()
+            self.popover.pause.setText("Pause")
             self.popover.add_log(f"Steer: {text}")
             self._ui_state(CompanionState.WORKING, f"Steering: {text[:36]}")
             return True
@@ -548,7 +553,9 @@ class SkydiveDesktopApp:
         self._task_begins()
         self._task_text = text
         self._current_mode = mode
+        self.popover.set_mode(mode)
         self.popover.set_running(True)
+        self.popover.follow()
         self.main_window.set_running(True)
         self.monitor.watch_takeover = mode == Mode.DRIVE
 
@@ -686,6 +693,7 @@ class SkydiveDesktopApp:
             self.bridge.voice_timeout.emit(held)
 
     def _show_armed(self, detail: str = "Listening…") -> None:
+        self.popover.follow()
         self.popover.set_mic_active(True)
         self.main_window.set_mic_active(True)
         px, py = self.agent.executor.pointer_position()
@@ -842,6 +850,7 @@ class SkydiveDesktopApp:
             return
         if self._running and not self._chatting:
             self.agent.hold.speech.set()
+        self.popover.follow()
         self.popover.set_mic_active(True)
         self.main_window.set_mic_active(True)
         px, py = self.agent.executor.pointer_position()
@@ -920,19 +929,23 @@ class SkydiveDesktopApp:
     def _ui_state(self, state: CompanionState, detail: str) -> None:
         if self._running and detail and state == CompanionState.WORKING:
             self._progress = detail
-        self.popover.set_state(state, detail)
+        if self.agent.hold.manual.is_set() and state not in (CompanionState.LISTENING, CompanionState.ERROR):
+            self.popover.show_progress("Paused")
+        else:
+            self.popover.set_state(state, detail)
         self.main_window.set_state(state, detail)
         self.overlay.set_companion_state(state, detail)
         self.tray.setIcon(make_app_icon(STATE_COLORS.get(state, "#F97316") if state != CompanionState.IDLE else "#F97316"))
 
     def _ui_step_added(self, step) -> None:
+        self._progress = f"{step.status}: {step.command}"
         self.popover.add_step(step)
         self.main_window.on_step(step)
 
     def _ui_overlay_shape(self, shape: OverlayShape) -> None:
         if shape.kind == "answer":
             # Show floating AnswerCard only when main chat window isn't focused in front
-            if not self.main_window.isActiveWindow():
+            if not self.main_window.isActiveWindow() and not self.popover.isVisible():
                 self.answer_card.show_answer(shape.label)
         else:
             self.overlay.add_shape(shape)
@@ -950,6 +963,7 @@ class SkydiveDesktopApp:
             self._speak_when_quiet(f"{reason[:280]} {ASK}", force=True, still=lambda: self.confirm_pill.waiting)
 
     def _ui_run_finished(self, ok: bool, summary: str, answer_text: str) -> None:
+        chat_reply = self._chatting
         self._running = self._chatting = False
         self.monitor.watch_takeover = False
         self.popover.set_running(False)
@@ -978,6 +992,10 @@ class SkydiveDesktopApp:
                 # The user asked something: the next task must not swallow the answer
                 self._speak_when_quiet(spoken_result(True, summary, answer_text, by_voice=True))
             return
+        if not chat_reply and reply:
+            self.popover.show_reply(reply, asks_user(reply))
+            if asks_user(reply):
+                self.popover.follow()
         self._speak_result(ok, summary, answer_text)
         follow = hands_free and was_voice and self.config.follow_up_seconds > 0
         if follow:

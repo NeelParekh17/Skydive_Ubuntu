@@ -76,3 +76,27 @@ def test_skill_and_memory_boundaries(tmp_path):
     assert "Blue or green?" not in memory.path.read_text()
     memory.handle_request("forget everything")
     assert memory.context_lines() == []
+
+
+def test_floating_panel(app):
+    panel = app.popover
+    panel.set_running(True)
+    panel.follow()
+    panel.toggle_compact()
+    assert panel.bar_card.isHidden() and panel.btn_stop.isVisible()
+    panel.pause.click()
+    assert app.agent.hold.manual.is_set()
+    panel.pause.click()
+    assert "fresh observation" in app.agent.take_unread_steering()
+    panel.set_running(False)
+    panel.show_reply("Open the first or second tab?", True)
+    assert panel.choices.isVisible() and panel.bar_card.isVisible()
+    panel.fill_choice("Second")
+    assert panel.txt_ask.text() == "The second one"
+    assert panel.set_capture_hidden(True)
+    assert panel.windowOpacity() == 0
+    panel.set_capture_hidden(False)
+    assert panel.windowOpacity() == 1
+    target = panel.frameGeometry().center()
+    assert panel.avoid(target.x(), target.y())
+    assert not panel.frameGeometry().contains(target)
