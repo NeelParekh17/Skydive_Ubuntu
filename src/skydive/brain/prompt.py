@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..commands import NORM1000
 from ..types import ElementTable, Frame, Mode
+
+SESSION_SKILL = (Path(__file__).parents[1] / "skills/companion/SKILL.md").read_text(encoding="utf-8")
 
 _PLANNER_BASE = """You are TuxDive, an agent that operates an Ubuntu Linux computer for the user by emitting short command lines. Each line executes the instant you finish writing it while you keep streaming.
 
@@ -153,6 +157,13 @@ def build_system_prompt(
         prompt += (
             f"\nLanguage: The user speaks '{language}'. Understand them in that language, "
             "write say/answer/done in their language, but keep all command verbs strictly in English.\n"
+        )
+    prompt += "\n" + SESSION_SKILL
+    if mode == Mode.DRIVE:
+        prompt += (
+            "In Drive, prefer a labelled pointer click for an obvious visible target when it saves steps. "
+            "Use reliable shortcuts for address bars, clipboard, tab creation and typing. "
+            "Prefer exact accessible targets for ambiguous coordinates. Never move the pointer for show.\n"
         )
     return prompt
 

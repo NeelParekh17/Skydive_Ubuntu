@@ -53,3 +53,26 @@ def test_replace_stops_old_task_before_starting_new_one(app, monkeypatch):
     app._ui_run_finished(False, "Stopped", "")
     assert started == [("open Calendar", Mode.DRIVE)]
     assert live_intent("wait for the page")[0] == "correct"
+
+
+def test_skill_and_memory_boundaries(tmp_path):
+    from skydive.brain.prompt import build_system_prompt
+    from skydive.memory import MemoryStore
+
+    for mode in Mode:
+        prompt = build_system_prompt(mode=mode, coord_space="pixels")
+        assert "live desktop companion" in prompt
+        assert ("labelled pointer click" in prompt) == (mode == Mode.DRIVE)
+    memory = MemoryStore(tmp_path / "memory.json")
+    memory.session_note("Reply", "Blue or green?")
+    memory.session_note("Reply", "password is dontstore")
+    memory.record("type my password dontstore", "ok", ok=True)
+    memory.handle_request("remember that DeskBuddy uses Python")
+    for i in range(12):
+        memory.handle_request(f"remember preference {i}")
+    context = str(memory.context_lines(query="open DeskBuddy"))
+    assert "DeskBuddy" in context and "Blue or green?" in context
+    assert "dontstore" not in context and "preference 1'" not in context
+    assert "Blue or green?" not in memory.path.read_text()
+    memory.handle_request("forget everything")
+    assert memory.context_lines() == []

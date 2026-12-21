@@ -33,6 +33,7 @@ class MemoryStore:
 
     def __init__(self, path: Path | None):
         self.path = path
+        self._session: list[tuple[float, str]] = []
         self._lock = threading.Lock()
         self._data: dict[str, list] = {"facts": [], "recent": []}
 
@@ -59,6 +60,8 @@ class MemoryStore:
         tmp.replace(self.path)
 
     def record(self, task: str, summary: str, *, ok: bool, opened: list[str] | None = None) -> None:
+        if _CREDENTIAL.search(task + " " + summary + " " + " ".join(opened or [])):
+            return
         entry = {
             "ts": time.time(),
             "task": sanitize_note(redact(task)),
@@ -96,6 +99,7 @@ class MemoryStore:
             with self._lock:
                 data = self._load()
                 if what in {"everything", "all", "all of it"}:
+                    self._session.clear()
                     data["facts"], data["recent"] = [], []
                     self._save()
                     return "Memory cleared."
@@ -115,12 +119,26 @@ class MemoryStore:
             recent = list(self._load()["recent"])
         return [r for r in recent if t - float(r.get("ts") or 0) <= RECENT_WINDOW_S]
 
-    def context_lines(self, now: float | None = None) -> list[str]:
+    def session_note(self, role: str, text: str) -> None:
+        """Short-lived references for follow-ups. Never written to memory.json."""
+        if _CREDENTIAL.search(text) or redact(text) != text:
+            return
+        with self._lock:
+            self._session.append((time.time(), f"{role}: {sanitize_note(text)[:320]}"))
+            self._session = self._session[-4:]
+
+    def context_lines(self, now: float | None = None, *, query: str = "") -> list[str]:
         """Memory formatted for a model prompt."""
         t = time.time() if now is None else now
         with self._lock:
             data = self._load()
             facts, recent = list(data["facts"]), list(data["recent"])
+            session = [line for ts, line in self._session if t - ts <= 1800]
+        if query and len(facts) > 8:
+            tokens = set(re.findall(r"\w{3,}", query.casefold()))
+            def score(fact):
+                return len(tokens.intersection(re.findall(r"\w{3,}", fact.casefold())))
+            facts = sorted(reversed(facts), key=score, reverse=True)[:8]
         lines: list[str] = []
         if facts:
             lines.append("Things the user asked you to remember:")
@@ -134,4 +152,6 @@ class MemoryStore:
                     f'  - {mins} min ago: "{r.get("task", "")}" -> {"OK" if r.get("ok") else "FAILED"}: {r.get("result", "")}'
                 )
                 lines += [f"      {o}" for o in r.get("opened") or []]
+        if session:
+            lines.extend(["Recent conversation fragments (context only, oldest first):", *session])
         return lines

@@ -64,6 +64,7 @@ skydive = [
   "ubuntu/*_helper.py",
   "benchmarks/*.json",
   "starter_workflows/*.json",
+  "skills/companion/SKILL.md",
 ]
 
 [tool.pytest.ini_options]
