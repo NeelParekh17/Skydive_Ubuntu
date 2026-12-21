@@ -119,3 +119,35 @@ async def test_pointer_moves_only_after_clearance(app, monkeypatch):
     app.agent.hold.speech.set()
     assert not await executor._approach(200, 500, "click left")
     mouse.move.assert_called_with(800, 200)
+
+
+async def test_question_never_dispatches_a_command(app, monkeypatch):
+    class TextOnly:
+        async def stream(self, messages, *, images, max_tokens):
+            assert not images and "Why" in messages[-1].content
+            yield 'click 10 20 "example"'
+
+    monkeypatch.setattr("skydive.brain.loop.get_provider", lambda *args: TextOnly())
+    assert live_intent("Why did you choose this?")[0] == "question"
+    result = await app.agent.side_answer("Why?", "search", "starting")
+    assert result.startswith("click") and not app.agent._steer_queue
+
+
+async def test_streaming_chat_restarts_in_chat_mode(app, monkeypatch):
+    from collections import deque
+
+    updates = deque()
+
+    async def stream(messages, **kwargs):
+        if messages[-1].content == "explain":
+            yield "stale"
+            updates.append("briefly")
+            yield "ignored"
+        else:
+            assert messages[-1].content == "briefly"
+            yield "new"
+
+    monkeypatch.setattr(app.agent.provider, "stream", stream)
+    res = await app.agent.chat("explain", updates=updates)
+    assert res.ok and res.answer_text == "new" and not updates
+    assert not app.agent._steer_queue

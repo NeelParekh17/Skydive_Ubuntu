@@ -108,6 +108,7 @@ class CommandPopover(QtWidgets.QWidget):
         self.setAttribute(WA_ShowWithoutActivating)
         self._compact = False
         self._history = False
+        self._editing_pause = False
         self._question = False
         self._capture_depth = 0
         self.config = config
@@ -277,6 +278,7 @@ class CommandPopover(QtWidgets.QWidget):
 
     def _editing(self, text):
         if self._running and text and self.pause.text() == "Pause" and not self.pause.isHidden():
+            self._editing_pause = True
             self._on_submit("pause", self._current_mode)
 
     def fill_choice(self, value):
@@ -349,8 +351,12 @@ class CommandPopover(QtWidgets.QWidget):
         self.adjustSize()
         if self._on_submit(text, self._current_mode) is not False:
             self.txt_ask.clear()
+            if self._editing_pause and self.pause.text() == "Resume" and text.lower().strip(" .!?") not in {"pause", "wait", "hold on", "pause task"}:
+                self._on_submit("resume", self._current_mode)
+            self._editing_pause = False
 
     def set_running(self, running: bool, *, can_steer: bool = True) -> None:
+        self._editing_pause = False
         self._running = running
         self.pause.setVisible(running and can_steer)
         self.pause.setText("Pause")

@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections import deque
 import time
 from typing import Callable
 
@@ -68,6 +69,7 @@ class _QtSignalBridge(QtCore.QObject):
     state_changed = QtCore.pyqtSignal(object, str)
     step_added = QtCore.pyqtSignal(object)
     token_received = QtCore.pyqtSignal(str)
+    side_reply = QtCore.pyqtSignal(int, str)
     answer_received = QtCore.pyqtSignal(str)
     log_added = QtCore.pyqtSignal(str)
     overlay_shape = QtCore.pyqtSignal(object)
@@ -132,7 +134,10 @@ class SkydiveDesktopApp:
         self._replacement = None
         self._progress = "Starting…"
         self._speech_epoch = self._recording_epoch = 0
-        self._chatting = False  # what runs is a chat answer, which cannot be steered
+        self._chatting = False
+        self._chat_updates = None
+        self._side_id = 0
+        self._side_future = None
         self._quitting = False
         self.voice = VoiceRouter()
         self.listener: HandsFreeListener | None = None
@@ -184,6 +189,7 @@ class SkydiveDesktopApp:
         self.bridge.state_changed.connect(self._ui_state)
         self.bridge.step_added.connect(self._ui_step_added)
         self.bridge.token_received.connect(self.main_window.on_token)
+        self.bridge.side_reply.connect(self._show_side_reply)
         self.bridge.answer_received.connect(self.main_window.on_answer)
         self.bridge.log_added.connect(self.popover.add_log)
         self.bridge.overlay_shape.connect(self._ui_overlay_shape)
@@ -392,7 +398,36 @@ class SkydiveDesktopApp:
         self.bridge.log_added.emit(f"TuxDive: {text}")
         self._said = text
 
+    def _cancel_side(self):
+        self._side_id += 1
+        if self._side_future is not None:
+            self._side_future.cancel()
+            self._side_future = None
+
+    def _ask_side(self, question):
+        self._cancel_side()
+        ticket = self._side_id
+        goal, progress = self._task_text, self._progress
+        self.popover.show_reply("Answering your question…")
+        async def answer():
+            try:
+                reply = await self.agent.side_answer(question, goal, progress)
+            except Exception:
+                reply = "Could not answer that question. The current task is unchanged."
+            self.bridge.side_reply.emit(ticket, reply)
+
+        self._side_future = asyncio.run_coroutine_threadsafe(answer(), self._loop)
+
+    def _show_side_reply(self, ticket, reply):
+        if ticket != self._side_id or self.agent.killswitch.stopped or not reply:
+            return
+        self.popover.add_log(reply)
+        if self._running or not self.popover.choices.isVisible():
+            self.popover.show_reply(reply)
+        self.popover.follow()
+
     def _task_begins(self) -> None:
+        self._cancel_side()
         self.speaker.stop()
         self._running = True
         self._progress = "Starting…"
@@ -470,7 +505,7 @@ class SkydiveDesktopApp:
             self.agent.killswitch.trigger(f"Paused — {reason}")
 
     def emergency_stop(self) -> None:
-        self._speech_epoch += 1
+        self._cancel_side()
         self._replacement = None
         self._next_voice_task = ""
         self.speaker.stop()
@@ -508,20 +543,23 @@ class SkydiveDesktopApp:
             return False
         self._task_begins()
         self._chatting = True
-        self.main_window.set_running(True, can_steer=False)
-        self.popover.set_running(True, can_steer=False)
+        updates = self._chat_updates = deque()
+        self.main_window.set_running(True)
+        self.popover.set_running(True)
+        self.popover.pause.hide()
 
         msg_history = [Message(m.role, m.content) for m in history if m.role in ("user", "assistant")]
 
         async def _run_chat() -> None:
             cb = RunCallbacks(
                 on_state=lambda st, d: self.bridge.state_changed.emit(st, d),
+                on_answer=self.bridge.answer_received.emit,
                 on_token=lambda ch: self.bridge.token_received.emit(ch),
                 on_log=lambda m: self.bridge.log_added.emit(m),
             )
             if self._card_closing:
                 await asyncio.sleep(0.3)  # GNOME fades windows out
-            res = await self.agent.chat(text, history=msg_history, attach_screen=attach_screen, callbacks=cb, keep_stop=True)
+            res = await self.agent.chat(text, history=msg_history, attach_screen=attach_screen, callbacks=cb, keep_stop=True, updates=updates)
             self.bridge.run_finished.emit(res.ok, res.summary, res.answer_text)
 
         asyncio.run_coroutine_threadsafe(_run_chat(), self._loop)
@@ -537,10 +575,16 @@ class SkydiveDesktopApp:
             self.emergency_stop()
             return True
         if self._running:
+            if self._chatting and self._chat_updates is not None and not self.agent.killswitch.stopped:
+                self._chat_updates.append(text)
+                return True
             if self._chatting or self.agent.killswitch.stopped:
                 self.popover.add_log("Still finishing the last request; send this again in a moment.")
                 return False
             intent, value = live_intent(text)
+            if intent == "question":
+                self._ask_side(value)
+                return True
             if intent == "status":
                 self.popover.add_log(self._progress)
                 self.popover.show_progress(self._progress)
@@ -817,6 +861,9 @@ class SkydiveDesktopApp:
             self._ui_state(CompanionState.WORKING, "Already on it…")
             return
         if self._running:
+            if self._chatting and self._chat_updates is not None and not self.agent.killswitch.stopped:
+                self._chat_updates.append(text)
+                return
             if not self._chatting and not self.agent.killswitch.stopped and live_intent(text)[0] != "correct":
                 self.submit_task(text, self._current_mode)
                 return
@@ -937,10 +984,7 @@ class SkydiveDesktopApp:
             self._voice_stop()
             return
         if self._running:
-            if self._chatting:
-                self._voice_command(text, stt_ms)
-            else:
-                self.submit_task(text, self._current_mode)
+            self.submit_task(text, self._current_mode)
             return
         self._ui_state(CompanionState.WORKING, f'Heard ({stt_ms:.0f} ms): "{text[:45]}"')
         if self.main_window.isVisible():
@@ -996,6 +1040,11 @@ class SkydiveDesktopApp:
         was_voice, self._voice_task = self._voice_task, False
         hands_free = self.listener is not None and self.config.hands_free
         late = self.agent.take_unread_steering()
+        updates, self._chat_updates = self._chat_updates, None
+        if chat_reply and updates and not self.agent.killswitch.stopped:
+            # A message that arrived between stream completion and Qt handling this event stays chat-only.
+            self.submit_chat(" ".join(updates), self.main_window.current_thread.messages, False)
+            return
         if self._replacement:
             text, mode = self._replacement
             self._replacement = None
@@ -1015,7 +1064,7 @@ class SkydiveDesktopApp:
                 # The user asked something: the next task must not swallow the answer
                 self._speak_when_quiet(spoken_result(True, summary, answer_text, by_voice=True))
             return
-        if not chat_reply and reply:
+        if (not chat_reply or self.popover.isVisible()) and reply:
             self.popover.show_reply(reply, asks_user(reply))
             if asks_user(reply):
                 self.popover.follow()

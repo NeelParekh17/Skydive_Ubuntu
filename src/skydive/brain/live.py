@@ -32,6 +32,10 @@ def live_intent(text: str) -> tuple[str, str]:
         return "resume", ""
     if words in {"status", "what are you doing", "where are we", "what's happening", "what did you do"}:
         return "status", ""
+    if match := re.fullmatch(r"(?:quick question|question)[:,. ]+(.+)", text.strip(), re.I):
+        return "question", match[1]
+    if re.match(r"^(why |what (?:is|does|are) |how (?:does|do|is) )", words):
+        return "question", text
     if match := re.fullmatch(r"(?:forget that|cancel that|replace task)[,.: ]+(.+)", text.strip(), re.I):
         return "replace", match[1].strip()
     if re.match(r"^(?:also|and then|after that)\b", words):
