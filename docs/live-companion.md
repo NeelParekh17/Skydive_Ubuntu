@@ -1,6 +1,6 @@
 # Working with the live companion
 
-Start `tuxdive gui --compact` or select **Compact Bar** from the tray. Desktop tasks also open the panel. Drag the TuxDive title to move it. Use **−** to collapse it and **≡** to see recent activity. The **×** hides the panel while work continues. Use the red square to stop.
+Start `tuxdive gui --compact` or select **Compact Bar** from the tray. Desktop tasks also open the panel. Drag the waveform or empty background to move the pill. Drag any edge or corner to resize it. The arrow opens the composer and replies. Use **⋯** for history, settings or resetting the size. On X11 and XWayland, TuxDive remembers your position and sizes for each view. The **×** hides the panel while work continues. Use the red square to stop.
 
 Hold your configured talk shortcut (normally Ctrl+Space), speak, and release. You can also use the mic or type a correction and press Enter. Hands-free listening remains optional. During a desktop task, try these examples.
 

@@ -10,7 +10,9 @@ from skydive.types import Mode
 
 @pytest.fixture
 def app():
-    desktop = SkydiveDesktopApp(Config(provider="fake:demo", speak_replies=False, hands_free=False), fake=True)
+    desktop = SkydiveDesktopApp(
+        Config(provider="fake:demo", speak_replies=False, hands_free=False), fake=True
+    )
     desktop._running = True
     desktop._current_mode = Mode.DRIVE
     yield desktop
@@ -82,6 +84,8 @@ def test_floating_panel(app):
     panel = app.popover
     panel.set_running(True)
     panel.follow()
+    assert panel.bar_card.isHidden()
+    panel.toggle_compact()
     panel.toggle_compact()
     assert panel.bar_card.isHidden() and panel.btn_stop.isVisible()
     panel.pause.click()
@@ -179,3 +183,48 @@ async def test_pause_prevents_queued_commands_and_stop_releases_wait(app):
     app.emergency_stop()
     result = await asyncio.wait_for(run, 2)
     assert not result.ok and not app.agent.has_acted
+
+
+def test_drag_resize_and_reopen(app, tmp_path, monkeypatch):
+    from skydive.gui.qt_compat import Qt, QtCore, QtGui, QtWidgets
+
+    panel = app.popover
+    prefs = QtCore.QSettings(str(tmp_path / "bar.ini"), QtCore.QSettings.Format.IniFormat)
+    monkeypatch.setattr(panel, "_prefs", prefs)
+    panel.follow()
+    panel.move(70, 80)
+    app.qt_app.processEvents()
+
+    def drag(start, offset):
+        for kind, delta in (
+            (QtCore.QEvent.Type.MouseButtonPress, QtCore.QPoint()),
+            (QtCore.QEvent.Type.MouseMove, offset),
+            (QtCore.QEvent.Type.MouseButtonRelease, offset),
+        ):
+            point = QtCore.QPointF(start + delta)
+            button = Qt.MouseButton.LeftButton
+            event = QtGui.QMouseEvent(
+                kind,
+                point,
+                QtCore.QPointF(panel.mapToGlobal(point.toPoint())),
+                button,
+                button,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QtWidgets.QApplication.sendEvent(panel, event)
+
+    original = panel.geometry()
+    change = QtCore.QPoint(36, 16)
+    drag(QtCore.QPoint(28, 24), change)
+    assert panel.pos() == original.topLeft() + change
+    drag(panel.rect().bottomRight() - QtCore.QPoint(2, 2), change)
+    assert panel.size() == original.size() + QtCore.QSize(36, 16)
+    chosen = panel.geometry()
+    panel.add_log("A much longer status message " * 10)
+    panel.toggle_compact()
+    panel.toggle_compact()
+    panel.hide()
+    panel.show_anchored()
+    assert panel.geometry() == chosen
+    assert prefs.value("position") == chosen.topLeft()
+    assert prefs.value("pill") == chosen.size()

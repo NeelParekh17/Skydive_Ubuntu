@@ -613,7 +613,7 @@ class SkydiveDesktopApp:
                 self.confirm_pill.answer(False)
             if intent == "pause":
                 self.agent.hold.manual.set()
-                self.popover.pause.setText("Resume")
+                self.popover.set_paused(True)
                 self.popover.show_progress("Paused")
                 return True
             if intent == "resume":
@@ -625,7 +625,7 @@ class SkydiveDesktopApp:
                 text = "Keep the existing goal and add this step: " + value
             self.agent.steer(text)
             self.agent.hold.manual.clear()
-            self.popover.pause.setText("Pause")
+            self.popover.set_paused(False)
             self.popover.add_log(f"Steer: {text}")
             self._ui_state(CompanionState.WORKING, f"Steering: {text[:36]}")
             return True
