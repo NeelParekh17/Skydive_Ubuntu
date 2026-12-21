@@ -1,0 +1,55 @@
+import asyncio
+
+import pytest
+
+from skydive.brain.live import ActionHold, live_intent
+from skydive.config import Config
+from skydive.gui.app import SkydiveDesktopApp
+from skydive.types import Mode
+
+
+@pytest.fixture
+def app():
+    desktop = SkydiveDesktopApp(Config(provider="fake:demo", speak_replies=False, hands_free=False), fake=True)
+    desktop._running = True
+    desktop._current_mode = Mode.DRIVE
+    yield desktop
+    desktop.quit()
+
+
+async def test_speech_never_releases_a_manual_pause():
+    hold = ActionHold()
+    hold.manual.set()
+    hold.speech.set()
+    wait = asyncio.create_task(hold.ready(lambda: False))
+    hold.speech.clear()
+    await asyncio.sleep(0.04)
+    assert not wait.done()
+    hold.manual.clear()
+    assert await asyncio.wait_for(wait, 1)
+
+
+def test_interruption(app):
+    app.submit_task("wait", Mode.DRIVE)
+    assert app.agent.hold.manual.is_set()
+    app._ptt_result(0, "what are you doing?", 2)
+    assert not app.agent._steer_queue and app.agent.hold.manual.is_set()
+    app._ptt_result(0, "the second tab", 2)
+    assert not app.agent.hold.manual.is_set()
+    assert app.agent.take_unread_steering() == "the second tab"
+    app._voice_command("also check comments", 2)
+    assert "also check comments" in app.agent.take_unread_steering()
+    app.emergency_stop()
+    app._ptt_result(0, "open another tab", 2)
+    assert not app.agent._steer_queue and not app._next_voice_task
+
+
+def test_replace_stops_old_task_before_starting_new_one(app, monkeypatch):
+    started = []
+    app.submit_task("forget that, open Calendar", Mode.DRIVE)
+    assert app.agent.killswitch.stopped
+    monkeypatch.setattr("skydive.gui.app.screen_locked", lambda: False)
+    monkeypatch.setattr(app, "submit_task", lambda *args: started.append(args))
+    app._ui_run_finished(False, "Stopped", "")
+    assert started == [("open Calendar", Mode.DRIVE)]
+    assert live_intent("wait for the page")[0] == "correct"

@@ -263,6 +263,10 @@ class CommandPopover(QtWidgets.QWidget):
         self.list_steps.scrollToBottom()
         self.adjustSize()
 
+    def show_progress(self, text: str) -> None:
+        self.lbl_status.setText(text[:36])
+        self.lbl_status.show()
+
     def add_log(self, text: str) -> None:
         self.list_steps.setVisible(True)
         self.list_steps.addItem(text)

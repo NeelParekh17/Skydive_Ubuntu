@@ -37,6 +37,7 @@ from ..ubuntu.windows import find_one, is_claude_session, is_window_id, list_for
 from ..workflows import WorkflowStore
 from .grounder import locate as ground_locate
 from .numbers import parse_numbers
+from .live import ActionHold
 from .prompt import build_system_prompt, build_turn_context
 from .undo import UNDO_REQUEST, undo_line
 
@@ -239,6 +240,7 @@ class BrainAgent:
         self._last_cmd_needs_vision: bool = False
         self._task_seq = 0
         self.tasks: dict[int, TaskItem] = {}
+        self.hold = ActionHold()
         self._steer_queue: deque[str] = deque()
         self.has_acted = False  # the current task has done something, so it may look finished to the user
         self.next_waiting = False  # the user has already given the request that comes after this task
@@ -646,6 +648,9 @@ class BrainAgent:
                     )
                     return False, f"CANCELLED by user ({verdict.reason})", None
 
+        # Confirmation or validation may have taken seconds. Recheck before dispatch.
+        if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused or bool(self._steer_queue)):
+            return False, "CANCELLED: request changed", None
         self._emit_state(cb, CompanionState.WORKING, cmd.describe())
         self._last_cmd_needs_vision = False
         res = await self.executor.execute(cmd, mode=mode, frame=frame, elements=elements)
@@ -1067,6 +1072,8 @@ class BrainAgent:
                         'done "summary" now. Otherwise write done "FAILED: what is still missing".'
                     )
                     force_vision = True
+                if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused):
+                    break
                 if steered_before := self._drain_steer():
                     for note in steered_before:
                         self._emit_log(cb, f"[steer] {note}")
@@ -1320,6 +1327,8 @@ class BrainAgent:
                         if cmd is None:
                             return
                         if self.killswitch.stopped or self.killswitch.paused:
+                            continue
+                        if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused):
                             continue
                         if self._steer_queue:
                             # User steered mid-turn: drop remaining stale-plan commands and re-plan immediately
