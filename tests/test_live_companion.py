@@ -100,3 +100,22 @@ def test_floating_panel(app):
     target = panel.frameGeometry().center()
     assert panel.avoid(target.x(), target.y())
     assert not panel.frameGeometry().contains(target)
+
+
+async def test_pointer_moves_only_after_clearance(app, monkeypatch):
+    from unittest.mock import Mock
+
+    executor = app.agent.executor
+    mouse = Mock()
+    monkeypatch.setattr(executor, "_xtest", mouse)
+    mouse.pointer_position.return_value = (0, 0)
+    executor.clear_target = lambda x, y: False
+    assert not await executor._approach(800, 200, "click left")
+    mouse.move.assert_not_called()
+    executor.clear_target = lambda x, y: True
+    assert await executor._approach(800, 200, "click left")
+    assert 1 < mouse.move.call_count <= 7
+    mouse.move.assert_called_with(800, 200)
+    app.agent.hold.speech.set()
+    assert not await executor._approach(200, 500, "click left")
+    mouse.move.assert_called_with(800, 200)

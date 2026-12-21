@@ -71,6 +71,7 @@ class _QtSignalBridge(QtCore.QObject):
     answer_received = QtCore.pyqtSignal(str)
     log_added = QtCore.pyqtSignal(str)
     overlay_shape = QtCore.pyqtSignal(object)
+    clear_target = QtCore.pyqtSignal(int, int, object)
     companion_move = QtCore.pyqtSignal(int, int, str)
     voice_level = QtCore.pyqtSignal(float)
     run_finished = QtCore.pyqtSignal(bool, str, str)
@@ -186,6 +187,8 @@ class SkydiveDesktopApp:
         self.bridge.answer_received.connect(self.main_window.on_answer)
         self.bridge.log_added.connect(self.popover.add_log)
         self.bridge.overlay_shape.connect(self._ui_overlay_shape)
+        self.bridge.clear_target.connect(self._ui_clear_target)
+        self.agent.executor.clear_target = self._clear_target
         self.bridge.companion_move.connect(self.overlay.move_companion)
         self.bridge.voice_level.connect(self.overlay.set_voice_level)
         self.bridge.voice_level.connect(self.popover.set_level)
@@ -278,6 +281,26 @@ class SkydiveDesktopApp:
         act_quit = menu.addAction("Quit")
         act_quit.triggered.connect(self.quit)
         self.tray.setContextMenu(menu)
+
+    def _clear_target(self, x, y):
+        # Executor runs this off the UI thread. Missing the acknowledgement means no click.
+        done = threading.Event()
+        result = []
+        self.bridge.clear_target.emit(x, y, (done, result))
+        return done.wait(0.5) and result == [True]
+
+    def _ui_clear_target(self, x, y, request):
+        done, result = request
+
+        def check():
+            bar = self.popover
+            result.append(not bar.isVisible() or not bar.frameGeometry().contains(x, y))
+            done.set()
+
+        if self.popover.avoid(x, y):
+            QtCore.QTimer.singleShot(60, check)
+        else:
+            check()
 
     def _hide_overlay_for_capture(self, hidden: bool) -> bool:
         """True if something was on screen, which the desktop still needs a moment to remove."""

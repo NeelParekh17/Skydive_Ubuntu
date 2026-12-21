@@ -242,6 +242,9 @@ class BrainAgent:
         self.tasks: dict[int, TaskItem] = {}
         self.hold = ActionHold()
         self._steer_queue: deque[str] = deque()
+        self.executor.action_changed = lambda: (
+            self.hold.manual.is_set() or self.hold.speech.is_set() or bool(self._steer_queue)
+        )
         self.has_acted = False  # the current task has done something, so it may look finished to the user
         self.next_waiting = False  # the user has already given the request that comes after this task
         self._numbered_elements: ElementTable | None = None

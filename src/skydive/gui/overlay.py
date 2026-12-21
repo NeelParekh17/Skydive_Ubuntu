@@ -76,6 +76,7 @@ class CompanionOverlay(QtWidgets.QWidget):
         self._shapes: list[OverlayShape] = []
         self._phase = 0.0
         self._capture_hidden = False
+        self._pulse = None
 
         self._fit_screen()
         self._timer = QtCore.QTimer(self)
@@ -127,6 +128,8 @@ class CompanionOverlay(QtWidgets.QWidget):
         self._voice_level = max(0.0, min(1.0, float(level)))
 
     def move_companion(self, sx: int, sy: int, label: str = "") -> None:
+        if label.startswith(("click ", "double click")):
+            self._pulse = (sx, sy, time.monotonic())
         left, top, right, bottom = self._visible_area(sx, sy)
         self._target_x = clamp(sx, left + ORB_MARGIN_PX, right - ORB_MARGIN_PX)
         self._target_y = clamp(sy, top + ORB_MARGIN_PX, bottom - ORB_MARGIN_PX)
@@ -298,6 +301,18 @@ class CompanionOverlay(QtWidgets.QWidget):
                     p.drawEllipse(QtCore.QPointF(s.x, s.y), 10, 10)
                 if s.label:
                     self._draw_pill_label(p, s.x + 14, s.y - 12, s.label, col, alpha)
+
+        if self._pulse:
+            x, y, start = self._pulse
+            age = (time.monotonic() - start) / 0.42
+            if age < 1:
+                color = QtGui.QColor("#FF964D")
+                color.setAlphaF(1 - age)
+                p.setPen(QtGui.QPen(color, 2.5))
+                p.setBrush(QtGui.QBrush())
+                p.drawEllipse(QtCore.QPointF(x, y), 12 + 26 * age, 12 + 26 * age)
+            else:
+                self._pulse = None
 
         # 2. Draw Companion Orb + Trail
         if self._visible_companion:
