@@ -108,8 +108,7 @@ class CommandPopover(QtWidgets.QWidget):
         self.setAttribute(WA_ShowWithoutActivating)
         self._compact = False
         self._history = False
-        self._editing_pause = False
-        self._question = False
+        self.has_question = False
         self._capture_depth = 0
         self.config = config
         self._on_submit = on_submit
@@ -216,7 +215,6 @@ class CommandPopover(QtWidgets.QWidget):
         self.txt_ask = QtWidgets.QLineEdit()
         self.txt_ask.setObjectName("BarInput")
         self.txt_ask.setPlaceholderText("Ask TuxDive…")
-        self.txt_ask.textEdited.connect(self._editing)
         self.txt_ask.returnPressed.connect(self._submit_clicked)
         input_row.addWidget(self.txt_ask, 1)
 
@@ -276,17 +274,12 @@ class CommandPopover(QtWidgets.QWidget):
     def set_mode(self, mode: Mode) -> None:
         self._current_mode = mode
 
-    def _editing(self, text):
-        if self._running and text and self.pause.text() == "Pause" and not self.pause.isHidden():
-            self._editing_pause = True
-            self._on_submit("pause", self._current_mode)
-
     def fill_choice(self, value):
         self.txt_ask.setText("The " + value.lower() + " one")
         self.txt_ask.setFocus()
 
     def show_reply(self, text, question=False):
-        self._question = question
+        self.has_question = question
         self.reply.setText(text[-420:])
         self.reply.setVisible(bool(text))
         self.choices.setVisible(question and " or " in text.lower())
@@ -302,7 +295,7 @@ class CommandPopover(QtWidgets.QWidget):
         self.fold.setText("+" if self._compact else "−")
         self.bar_card.setVisible(not self._compact)
         self.reply.setVisible(not self._compact and bool(self.reply.text()))
-        self.choices.setVisible(not self._compact and " or " in self.reply.text().lower() and self._question)
+        self.choices.setVisible(not self._compact and " or " in self.reply.text().lower() and self.has_question)
         self.list_steps.setVisible(not self._compact and self._history)
         self.adjustSize()
 
@@ -325,7 +318,11 @@ class CommandPopover(QtWidgets.QWidget):
         if not self.isVisible() and not self._capture_depth:
             return False
         self._capture_depth = max(0, self._capture_depth + (1 if hidden else -1))
-        self.setWindowOpacity(0.0 if self._capture_depth else 1.0)
+        if QtWidgets.QApplication.platformName().startswith("wayland"):
+            # The native Wayland plugin cannot change the opacity of a top-level window.
+            self.setVisible(not self._capture_depth)
+        else:
+            self.setWindowOpacity(0.0 if self._capture_depth else 1.0)
         return True
 
     def avoid(self, x, y):
@@ -351,17 +348,14 @@ class CommandPopover(QtWidgets.QWidget):
         self.adjustSize()
         if self._on_submit(text, self._current_mode) is not False:
             self.txt_ask.clear()
-            if self._editing_pause and self.pause.text() == "Resume" and text.lower().strip(" .!?") not in {"pause", "wait", "hold on", "pause task"}:
-                self._on_submit("resume", self._current_mode)
-            self._editing_pause = False
 
     def set_running(self, running: bool, *, can_steer: bool = True) -> None:
-        self._editing_pause = False
         self._running = running
         self.pause.setVisible(running and can_steer)
         self.pause.setText("Pause")
         if running:
             self.list_steps.clear()
+            self.has_question = False
             self.reply.clear()
             self.reply.hide()
             self.choices.hide()
@@ -394,15 +388,10 @@ class CommandPopover(QtWidgets.QWidget):
         text = f"{badge} {step.command}"
         if step.detail and step.detail != step.command:
             text += f" — {step.detail[:80]}"
-        self.list_steps.setVisible(self._history and not self._compact)
-        if self.list_steps.count() >= 80:
-            self.list_steps.takeItem(0)
-        self.list_steps.addItem(text)
-        self.list_steps.scrollToBottom()
-        self.adjustSize()
+        self.add_log(text)
 
     def show_progress(self, text: str) -> None:
-        self.lbl_status.setText(text[:36])
+        self.lbl_status.setText(text[:56])
         self.lbl_status.show()
 
     def add_log(self, text: str) -> None:

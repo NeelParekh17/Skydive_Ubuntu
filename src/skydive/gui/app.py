@@ -134,6 +134,7 @@ class SkydiveDesktopApp:
         self._replacement = None
         self._progress = "Starting…"
         self._speech_epoch = self._recording_epoch = 0
+        self._transcribing = False
         self._chatting = False
         self._chat_updates = None
         self._side_id = 0
@@ -198,6 +199,8 @@ class SkydiveDesktopApp:
         self.bridge.companion_move.connect(self.overlay.move_companion)
         self.bridge.voice_level.connect(self.overlay.set_voice_level)
         self.bridge.voice_level.connect(self.popover.set_level)
+        self.popover.txt_ask.textChanged.connect(self._editing_changed)
+        self.main_window.txt_input.textChanged.connect(self._editing_changed)
         self.bridge.run_finished.connect(self._ui_run_finished)
         self.bridge.confirm_requested.connect(self._ui_confirm_request)
         self.bridge.hide_overlay_req.connect(self._ui_hide_overlay)
@@ -422,7 +425,7 @@ class SkydiveDesktopApp:
         if ticket != self._side_id or self.agent.killswitch.stopped or not reply:
             return
         self.popover.add_log(reply)
-        if self._running or not self.popover.choices.isVisible():
+        if self._running or not self.popover.has_question:
             self.popover.show_reply(reply)
         self.popover.follow()
 
@@ -496,8 +499,19 @@ class SkydiveDesktopApp:
         self.agent.capturer.set_private_app(app_name or None)
         self.popover.refresh_config(self.config)
 
+    def _editing_changed(self):
+        if not self._running or self._chatting:
+            return
+        if self.popover.txt_ask.text() or self.main_window.txt_input.toPlainText():
+            self.agent.hold.editing.set()
+            self.popover.show_progress("Editing correction…")
+        else:
+            self.agent.hold.editing.clear()
+            if self.agent.hold.manual.is_set():
+                self.popover.show_progress("Paused")
+
     def _on_user_takeover(self, reason: str) -> None:
-        if self.agent.hold.manual.is_set():
+        if self.agent.hold.editing.is_set():
             return  # dispatch is already blocked while editing the correction
         if self.agent.executor.admin_running:
             return  # typing the sudo password; Esc twice still stops
@@ -586,6 +600,7 @@ class SkydiveDesktopApp:
                 self._ask_side(value)
                 return True
             if intent == "status":
+                self.popover.follow()
                 self.popover.add_log(self._progress)
                 self.popover.show_progress(self._progress)
                 return True
@@ -602,6 +617,7 @@ class SkydiveDesktopApp:
                 self.popover.show_progress("Paused")
                 return True
             if intent == "resume":
+                self.agent.hold.editing.clear()
                 if not self.agent.hold.manual.is_set():
                     return True
                 text = "Resume the current task from a fresh observation. Skip completed steps."
@@ -909,17 +925,18 @@ class SkydiveDesktopApp:
             self._show_armed()
 
     def _start_listening(self) -> None:
-        if self.mic.is_recording or self.agent.hold.speech.is_set():
+        if self.mic.is_recording or self._transcribing:
             return
         self.speaker.stop()
         try:
+            if self._running and not self._chatting:
+                self.agent.hold.speech.set()
             self._recording_epoch = self._speech_epoch
             self.mic.start()
         except Exception as exc:
+            self.agent.hold.speech.clear()
             self.popover.add_log(f"Mic error: {exc}")
             return
-        if self._running and not self._chatting:
-            self.agent.hold.speech.set()
         self.popover.follow()
         self.popover.set_mic_active(True)
         self.main_window.set_mic_active(True)
@@ -940,6 +957,9 @@ class SkydiveDesktopApp:
         self._ui_state(CompanionState.THINKING, "Transcribing speech…")
 
         epoch = self._recording_epoch
+        if epoch != self._speech_epoch:
+            return
+        self._transcribing = True
         async def _transcribe() -> None:
             import time as _time
 
@@ -971,6 +991,7 @@ class SkydiveDesktopApp:
         asyncio.run_coroutine_threadsafe(_transcribe(), self._loop)
 
     def _ptt_result(self, epoch, text, ms):
+        self._transcribing = False
         if epoch != self._speech_epoch:
             return
         try:
@@ -1032,6 +1053,7 @@ class SkydiveDesktopApp:
     def _ui_run_finished(self, ok: bool, summary: str, answer_text: str) -> None:
         chat_reply = self._chatting
         self._running = self._chatting = False
+        self.agent.hold.editing.clear()
         self.monitor.watch_takeover = False
         self.popover.set_running(False)
         self.popover.add_log(("✓ " if ok else "✕ ") + summary)

@@ -151,3 +151,31 @@ async def test_streaming_chat_restarts_in_chat_mode(app, monkeypatch):
     res = await app.agent.chat("explain", updates=updates)
     assert res.ok and res.answer_text == "new" and not updates
     assert not app.agent._steer_queue
+
+
+def test_editing_status_does_not_restart_planner(app):
+    panel = app.popover
+    panel.set_running(True)
+    app._progress = "Looking for a tab"
+    panel.txt_ask.setText("status")
+    assert app.agent.hold.editing.is_set()
+    panel._submit_clicked()
+    assert not app.agent.hold.active() and not app.agent._steer_queue
+    assert panel.lbl_status.text() == app._progress
+
+
+def test_late_side_reply_after_stop_is_ignored(app):
+    ticket = app._side_id
+    app.emergency_stop()
+    app._show_side_reply(ticket, "outdated")
+    assert "outdated" not in app.popover.reply.text()
+
+
+async def test_pause_prevents_queued_commands_and_stop_releases_wait(app):
+    app.agent.hold.manual.set()
+    run = asyncio.create_task(app.agent.run("inspect the desktop and prepare apps", mode=Mode.DRIVE))
+    await asyncio.sleep(0.1)
+    assert not run.done() and not app.agent.has_acted
+    app.emergency_stop()
+    result = await asyncio.wait_for(run, 2)
+    assert not result.ok and not app.agent.has_acted

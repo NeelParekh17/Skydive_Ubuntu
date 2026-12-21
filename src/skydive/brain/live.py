@@ -11,13 +11,18 @@ class ActionHold:
     def __init__(self):
         self.manual = Event()
         self.speech = Event()
+        self.editing = Event()
+
+    def active(self):
+        return self.manual.is_set() or self.speech.is_set() or self.editing.is_set()
 
     def clear(self):
         self.manual.clear()
         self.speech.clear()
+        self.editing.clear()
 
     async def ready(self, stopped):
-        while self.manual.is_set() or self.speech.is_set():
+        while self.active():
             if stopped():
                 return False
             await asyncio.sleep(0.03)

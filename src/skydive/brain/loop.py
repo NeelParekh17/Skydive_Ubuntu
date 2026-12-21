@@ -243,7 +243,7 @@ class BrainAgent:
         self.hold = ActionHold()
         self._steer_queue: deque[str] = deque()
         self.executor.action_changed = lambda: (
-            self.hold.manual.is_set() or self.hold.speech.is_set() or bool(self._steer_queue)
+            self.hold.active() or bool(self._steer_queue)
         )
         self.has_acted = False  # the current task has done something, so it may look finished to the user
         self.next_waiting = False  # the user has already given the request that comes after this task
@@ -1034,7 +1034,7 @@ class BrainAgent:
         empty_turns = 0  # replies in a row that held no command
         told_waiting = False  # the model knows that the user is waiting with the next request
         memory_lines = self.memory.context_lines(query=task_text) if not self.config.private_mode else []
-        recent_entries = self.memory.recent_entries()
+        recent_entries = [] if self.config.private_mode else self.memory.recent_entries()
         workflow_lines = self.workflows.context_lines(task_text, recent=recent_entries)
         turn_limit = max(self.config.max_turns, 40) if workflow_lines else self.config.max_turns
         started_at = time.time()
@@ -1278,7 +1278,7 @@ class BrainAgent:
                     else task_text
                 )
                 if steer_notes:
-                    task_item.text = effective_task
+                    task_item.text = task_text + " / Correction: " + " / ".join(steer_notes[-3:])
                 user_ctx = build_turn_context(
                     task=effective_task,
                     turn=turn,
@@ -1676,7 +1676,7 @@ class BrainAgent:
         )
         sys_msg = Message("system", sys_msg.content + "\n" + SESSION_SKILL + "Chat only: respond in Markdown, never execute actions.")
         memory_lines = self.memory.context_lines(query=prompt) if not self.config.private_mode else []
-        if wf_lines := self.workflows.context_lines(prompt, recent=self.memory.recent_entries()):
+        if wf_lines := self.workflows.context_lines(prompt, recent=[] if self.config.private_mode else self.memory.recent_entries()):
             sys_msg = Message("system", sys_msg.content + "\n\n" + "\n".join(wf_lines))
         msgs = [sys_msg]
         if memory_lines:
