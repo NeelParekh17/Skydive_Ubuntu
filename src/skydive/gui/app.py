@@ -609,6 +609,12 @@ class SkydiveDesktopApp:
                 self.emergency_stop()
                 self._replacement = (value, current)
                 return True
+            if intent == "add":
+                self.agent.steer(text)
+                self.popover.add_log("Added: " + text)
+                self._task_text += " / " + text
+                self.popover.show_progress("Added to this task")
+                return True
             if self.confirm_pill.waiting:
                 self.confirm_pill.answer(False)
             if intent == "pause":
@@ -621,13 +627,13 @@ class SkydiveDesktopApp:
                 if not self.agent.hold.manual.is_set():
                     return True
                 text = "Resume the current task from a fresh observation. Skip completed steps."
-            elif intent == "add":
-                text = "Keep the existing goal and add this step: " + value
+            else:
+                self._task_text += " / " + text
             self.agent.steer(text)
             self.agent.hold.manual.clear()
             self.popover.set_paused(False)
-            self.popover.add_log(f"Steer: {text}")
-            self._ui_state(CompanionState.WORKING, f"Steering: {text[:36]}")
+            self.popover.add_log(f"Update: {text}")
+            self._ui_state(CompanionState.WORKING, "Applying changes…")
             return True
         if not self.fake and not self._ensure_consent():
             self.popover.add_log("Cancelled: privacy disclosure not accepted.")
@@ -961,23 +967,26 @@ class SkydiveDesktopApp:
         if epoch != self._speech_epoch:
             return
         self._transcribing = True
+        # CPU language detection can exceed the English-only timeout on a cold start.
+        timeout = 45.0 if is_local_stt(self.config.stt) and self.config.stt_language != "en" else 15.0
+
         async def _transcribe() -> None:
             import time as _time
 
             t0 = _time.perf_counter()
             try:
                 stt = get_stt(self.config.stt, self.config)
-                text = await asyncio.wait_for(stt.transcribe(pcm, rate), timeout=15.0)
+                text = await asyncio.wait_for(stt.transcribe(pcm, rate), timeout=timeout)
                 stt_ms = (_time.perf_counter() - t0) * 1000.0
                 if not text:
                     self.bridge.ptt_result.emit(epoch, "", 0.0)
-                    self.bridge.state_changed.emit(CompanionState.IDLE, "Heard silence — try again")
+                    self.bridge.state_changed.emit(CompanionState.IDLE, "Speech unclear — try again")
                     return
                 self.bridge.log_added.emit(f'Voice ({stt_ms:.0f} ms): “{text}”')
                 self.bridge.ptt_result.emit(epoch, text, stt_ms)
                 return
             except asyncio.TimeoutError:
-                err_msg = f"Speech-to-text ({self.config.stt}) timed out after 15s."
+                err_msg = f"Speech-to-text ({self.config.stt}) timed out after {timeout:g}s."
                 self.bridge.log_added.emit(err_msg)
                 self.bridge.state_changed.emit(CompanionState.ERROR, err_msg)
                 self.bridge.system_notice.emit(err_msg)

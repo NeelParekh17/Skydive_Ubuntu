@@ -174,3 +174,18 @@ def test_a_decider_behind_a_cli_is_disclosed(spec):
     (svc,) = cfg.hosted_services()
     assert svc["role"] == "Decider" and "CLI ->" in svc["url"]
     assert Config(provider="ollama:x", decider="local").hosted_services() == []
+
+
+def test_speech_language_auto_selects_multilingual_checkpoint(keyring, qt):
+    cfg = Config(provider="agy:gemini-helium", stt="local:tiny.en", stt_language="en")
+    dialog = settings.SettingsDialog(cfg)
+    assert dialog.language.currentData() == "en"
+    dialog.language.setCurrentIndex(dialog.language.findData("auto"))
+    dialog._save()
+    saved = Config.load()
+    assert saved.stt == "local:tiny" and saved.stt_language == "auto"
+    assert saved.provider == cfg.provider
+    dialog = settings.SettingsDialog(saved)
+    dialog.language.setEditText("nl")
+    dialog._save()
+    assert Config.load().stt_language == "nl"

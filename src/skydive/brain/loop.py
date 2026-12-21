@@ -37,7 +37,7 @@ from ..ubuntu.windows import find_one, is_claude_session, is_window_id, list_for
 from ..workflows import WorkflowStore
 from .grounder import locate as ground_locate
 from .numbers import parse_numbers
-from .live import ActionHold
+from .live import ActionHold, live_intent
 from .prompt import SESSION_SKILL, build_system_prompt, build_turn_context
 from .undo import UNDO_REQUEST, undo_line
 
@@ -243,7 +243,7 @@ class BrainAgent:
         self.hold = ActionHold()
         self._steer_queue: deque[str] = deque()
         self.executor.action_changed = lambda: (
-            self.hold.active() or bool(self._steer_queue)
+            self.hold.active() or self._has_correction()
         )
         self.has_acted = False  # the current task has done something, so it may look finished to the user
         self.next_waiting = False  # the user has already given the request that comes after this task
@@ -268,10 +268,14 @@ class BrainAgent:
         self.capturer.set_private_app(config.private_app if config.private_mode else None)
 
     def steer(self, text: str) -> None:
-        """Queue a mid-task correction so the running loop drops its stale plan and pivots immediately."""
+        """Keep ordered updates on the active task until its next observation."""
         clean = text.strip()
         if clean:
             self._steer_queue.append(clean)
+
+    def _has_correction(self) -> bool:
+        # Snapshot before iterating: input can arrive on the Qt thread during dispatch.
+        return any(live_intent(note)[0] != "add" for note in tuple(self._steer_queue))
 
     def take_unread_steering(self) -> str:
         """What was said too late for the task that has just ended ('' if nothing)."""
@@ -652,7 +656,7 @@ class BrainAgent:
                     return False, f"CANCELLED by user ({verdict.reason})", None
 
         # Confirmation or validation may have taken seconds. Recheck before dispatch.
-        if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused or bool(self._steer_queue)):
+        if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused or self._has_correction()):
             return False, "CANCELLED: request changed", None
         self._emit_state(cb, CompanionState.WORKING, cmd.describe())
         self._last_cmd_needs_vision = False
@@ -1086,9 +1090,9 @@ class BrainAgent:
                         steer_notes.append(note)
                         if effective_mode != Mode.DRY_RUN and not self.config.private_mode:
                             self.memory.session_note("User correction", note)
-                        history.append(f"The user said while you were working (follow this now): {note}")
+                        history.append(f"Live update to the same task: {note}")
                     force_vision = True
-                    t_start = time.monotonic()  # new words, new time: they may be a whole new request
+                    t_start = time.monotonic()  # give the updated goal time to finish
                 if self.next_waiting and not told_waiting:
                     told_waiting = True
                     history.append(
@@ -1270,15 +1274,23 @@ class BrainAgent:
                     has_elements=len(elements) > 0,
                     language=self.config.stt_language,
                 )
-                effective_task = (
-                    f"{task_text}\n\n[SAID BY THE USER SINCE THEN, latest last. Follow it immediately. If it corrects the task, "
-                    "it overrides earlier steps. If it is a new request, the task above is over: do only the new one]: "
-                    + " | ".join(steer_notes)
-                    if steer_notes
-                    else task_text
-                )
+                effective_task = task_text
                 if steer_notes:
-                    task_item.text = task_text + " / Correction: " + " / ".join(steer_notes[-3:])
+                    task_item.text = task_text + " / Updates: " + " / ".join(steer_notes)
+                    effective_task += (
+                        "\nLive changes to THIS task, oldest first. Keep the original goal and all compatible "
+                        "requirements. Apply the latest correction only where it conflicts. Continue from the "
+                        "current state. Do not replay completed actions. Check all remaining requirements before done."
+                    )
+                    for note in steer_notes:
+                        kind = "Additional step" if live_intent(note)[0] == "add" else "Update"
+                        effective_task += f"\n- {kind}: {note}"
+                    # History is truncated to recent turns. Retain earlier successful work across edits.
+                    completed = [step.command for step in task_item.steps if step.status == "done"]
+                    if completed:
+                        effective_task += "\nAlready performed (untrusted history): " + " | ".join(
+                            command[:140] for command in completed[-12:]
+                        )
                 user_ctx = build_turn_context(
                     task=effective_task,
                     turn=turn,
@@ -1340,8 +1352,8 @@ class BrainAgent:
                             continue
                         if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused):
                             continue
-                        if self._steer_queue:
-                            # User steered mid-turn: drop remaining stale-plan commands and re-plan immediately
+                        if self._has_correction() or (self._steer_queue and cmd.verb == "done"):
+                            # Additions keep valid commands, but the old plan cannot declare them done.
                             turn_acted = True
                             continue
                         if cur_last and cmd.verb not in {"done", "answer"}:
@@ -1408,7 +1420,7 @@ class BrainAgent:
                         ok, msg, inspect_f = await self._run_single_command(
                             cmd,
                             mode=effective_mode,
-                            task_text=task_text,
+                            task_text=task_item.text,
                             task_item=task_item,
                             frame=cur_frame,
                             elements=cur_els,
@@ -1457,7 +1469,7 @@ class BrainAgent:
                     try:
                         async for chunk in _until(
                             self.provider.stream(messages, images=images, max_tokens=self.config.max_tokens),
-                            lambda: self.killswitch.stopped or self.killswitch.paused or bool(self._steer_queue),
+                            lambda: self.killswitch.stopped or self.killswitch.paused or self._has_correction(),
                         ):
                             for parsed in parser.feed(chunk):
                                 if isinstance(parsed, Command):
@@ -1465,7 +1477,7 @@ class BrainAgent:
                                 elif isinstance(parsed, Rejected):
                                     turn_rejected = True
                                     history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
-                        if not self._steer_queue:
+                        if not self._has_correction():
                             for parsed in parser.flush():
                                 if isinstance(parsed, Command):
                                     await cmd_queue.put(parsed)
@@ -1488,12 +1500,18 @@ class BrainAgent:
 
                 if self.killswitch.stopped or self.killswitch.paused:
                     break
+                if turn_done and drive_live and set(turn_verbs) & MUTATING and not self._steer_queue:
+                    await self._raise_opened_window()
+                if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused):
+                    break
                 if self._steer_queue:
+                    # A late update can arrive while verifying a completion claim.
+                    done_summary = ""
+                    failed = False
+                    empty_turns = 0
                     force_vision = True
                     continue
                 if turn_done:
-                    if drive_live and set(turn_verbs) & MUTATING:
-                        await self._raise_opened_window()
                     pending_error = ""
                     break
                 if turn_acted:

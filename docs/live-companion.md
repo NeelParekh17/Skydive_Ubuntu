@@ -33,3 +33,19 @@ A question with two alternatives may show **First** and **Second** buttons. Thes
 3. Ask a quick question while working. Verify that its answer does not become a desktop command.
 4. Move the panel over the next target and test a click. Check capture exclusion and window positioning on Xorg and GNOME Wayland separately.
 5. Stop during transcription. Verify that a late transcript does not start a task. Repeat with a clarification and a pending approval.
+
+## Updating a task
+
+Hold the talk shortcut while the task is running or use the expanded text field. New actions wait while you speak or type. The current task keeps its goal, mode, recent progress and ordered updates.
+
+- “Also check the upload date” adds work without discarding the current batch of valid steps. The planner receives the addition on the next turn. An addition cannot answer an approval prompt.
+- “Actually, use the second tab” drops pending instructions from the old plan. The planner checks the screen again and continues the same task with the correction.
+- “Forget that, open Calendar” explicitly replaces the task. Stop or pause first if an action is time-sensitive.
+
+The planner still has time and step limits. Actions already sent cannot be retracted. Use the talk shortcut for a direct correction. Unaddressed hands-free requests may still queue separately.
+
+## Speaking multiple languages
+
+Under **Settings → Advanced**, choose a **Speech Model** such as `local:base` and set **Speech language** to **Auto-detect each recording**. Whisper detects each recording independently. Use a fixed language such as Hindi (`hi`) for short commands or when detection picks the wrong language or script. You can type another supported language code in the same box.
+
+Selecting Auto or a non-English language switches standard local English-only Whisper checkpoints to their multilingual equivalent. The first use may download the model. Local recognition runs on your computer. Recognition varies with the model, language, noise and mixed-language speech. This setting controls transcription. Voice output, the wake phrase and built-in controls such as “stop” have separate language support.

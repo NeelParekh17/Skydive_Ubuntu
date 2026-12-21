@@ -220,6 +220,16 @@ class ParakeetOnnxSTT:
         return await asyncio.to_thread(self._transcribe_sync, pcm, rate)
 
 
+def speech_model(spec: str, language: str) -> str:
+    """An explicit multilingual selection cannot be served by an English-only checkpoint."""
+    vendor, model = split_spec(spec)
+    lang = language.strip().lower().split("-", 1)[0]
+    if vendor in ("local", "faster-whisper", "whisper") and lang and lang != "en":
+        if model in {"tiny.en", "base.en", "small.en", "medium.en"}:
+            return f"{vendor}:{model[:-3]}"
+    return spec
+
+
 class LocalFasterWhisperSTT:
     """Offline faster-whisper STT (auto-uses CUDA GPU if cuBLAS/cuDNN present, else 4-thread CPU int8)."""
 
@@ -282,10 +292,13 @@ class LocalFasterWhisperSTT:
         if self.model_size.endswith(".en"):
             lang = "en"
         # The vocabulary makes a very short word ("no") look unlikely, so doubtful words get a second look without it
-        for hotwords in (", ".join(VOCABULARY), None):
+        # English hotwords bias short multilingual commands towards English.
+        hints = (", ".join(VOCABULARY), None) if lang == "en" else (None,)
+        for hotwords in hints:
             segments, _info = model.transcribe(
                 audio,
                 language=lang,
+                task="transcribe",
                 beam_size=1,
                 temperature=0.0,  # otherwise Whisper answers doubt with random guesses
                 vad_filter=False,
@@ -381,7 +394,7 @@ class GeminiSTT:
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url.rstrip("/")
-        self.language = language.strip()
+        self.language = "" if language.strip().lower() == "auto" else language.strip()
 
     async def transcribe(self, pcm: bytes, rate: int = 16000) -> str:
         if not pcm:
@@ -432,13 +445,13 @@ class FakeSTT:
 def get_stt(spec: str | None = None, config: Config | None = None) -> STTBackend:
     cfg = config or Config.load()
     s = (spec or cfg.stt or "parakeet:v3").strip()
-    vendor, model = split_spec(s)
+    vendor, model = split_spec(speech_model(s, cfg.stt_language))
     if vendor == "fake":
         return FakeSTT(model or "scroll down")
     if vendor == "parakeet":
         return ParakeetOnnxSTT(model or "v3")
     if vendor in ("local", "faster-whisper", "whisper"):
-        return LocalFasterWhisperSTT(model or "tiny.en", language=cfg.stt_language)
+        return LocalFasterWhisperSTT(model or "base", language=cfg.stt_language)
     if vendor in ("gemini", "google"):
         return GeminiSTT(
             model or "gemini-3.5-flash-lite",

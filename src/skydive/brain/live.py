@@ -43,6 +43,13 @@ def live_intent(text: str) -> tuple[str, str]:
         return "question", text
     if match := re.fullmatch(r"(?:forget that|cancel that|replace task)[,.: ]+(.+)", text.strip(), re.I):
         return "replace", match[1].strip()
-    if re.match(r"^(?:also|and then|after that)\b", words):
+    # Only unambiguous additions may let the previous plan finish its current batch.
+    additive = re.match(
+        r"^(?:also|and then|after that|additionally|también|además|और फिर|इसके अलावा)[, ]+",
+        " ".join(words.split()),
+    )
+    if additive and not re.search(
+        r"(?<!\w)(?:never|not|don't|don’t|instead|stop|cancel|avoid|except|skip|no|मत|नहीं)(?!\w)", words
+    ):
         return "add", text
     return "correct", text

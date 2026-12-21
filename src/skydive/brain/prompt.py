@@ -153,10 +153,15 @@ def build_system_prompt(
             prompt += _BACKGROUND_ADDON
     if has_elements:
         prompt += _ELEMENT_ADDON
-    if language:
+    if language and language.lower() != "auto":
         prompt += (
             f"\nLanguage: The user speaks '{language}'. Understand them in that language, "
             "write say/answer/done in their language, but keep all command verbs strictly in English.\n"
+        )
+    else:
+        prompt += (
+            "\nUse the language of the user's current request for replies. Understand mixed-language "
+            "updates, preserve names and quoted text, and keep command verbs in English.\n"
         )
     prompt += "\n" + SESSION_SKILL
     if mode == Mode.DRIVE:
