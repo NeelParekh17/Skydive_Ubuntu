@@ -13,7 +13,7 @@ from collections import deque
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Iterator
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from ..types import Frame
 from .env import detect_session_type
@@ -39,7 +39,7 @@ def _downscale(img: Image.Image, max_width: int) -> Image.Image:
     return img
 
 
-def _thumbnail_gray(img: Image.Image) -> Image.Image:
+def small_picture(img: Image.Image) -> Image.Image:
     return img.convert("L").resize((64, 36), Image.Resampling.BILINEAR)
 
 
@@ -83,7 +83,11 @@ def _private_window_rects_x11(app_name: str) -> list[tuple[int, int, int, int]]:
     return rects
 
 # The desktop shows a window's new content on its next picture, and the screen recording gets it after that
-OVERLAY_GONE_S = 0.12
+OVERLAY_GONE_S = 0.12  # at most
+OVERLAY_BACK_S = 0.25  # the overlay stays away this long after a picture, because the next one often follows at once
+LATE_PIXELS = 200  # a late caret, tick or focus ring is not worth asking the model again; a few words are more
+STILL_S = 0.25  # the picture has come to rest
+RESULT_RATIO = 0.012  # part of the screen that differs when a page, menu or dialog has appeared; a button is smaller
 
 
 class ScreenCapturer:
@@ -104,6 +108,7 @@ class ScreenCapturer:
         self.private_app = private_app or None
         self.fake = fake
         self._last_thumb: Image.Image | None = None
+        self._last_raw: Image.Image | None = None  # what the last frame was made from
         self._frame_seq = 0
         self._lock = threading.Lock()
         self._ring: deque[Frame] = deque(maxlen=8)
@@ -115,6 +120,8 @@ class ScreenCapturer:
         self.hide_own_windows: Callable[[bool], bool] | None = None
         self._clean_depth = 0
         self._clean_lock = threading.Lock()
+        self._overlay_gone = False  # something was drawn there, and it is hidden now
+        self._bring_back: threading.Timer | None = None
 
     @contextmanager
     def clean(self) -> Iterator[None]:
@@ -123,15 +130,47 @@ class ScreenCapturer:
         with self._clean_lock:
             self._clean_depth += 1
             if self._clean_depth == 1 and self.hide_own_windows:
-                if self.hide_own_windows(True):
-                    time.sleep(OVERLAY_GONE_S)
+                if self._bring_back is not None:
+                    self._bring_back.cancel()
+                    self._bring_back = None
+                if not self._overlay_gone:
+                    self._hide_overlay(self.hide_own_windows)
         try:
             yield
         finally:
             with self._clean_lock:
                 self._clean_depth -= 1
                 if self._clean_depth == 0 and self.hide_own_windows:
-                    self.hide_own_windows(False)
+                    timer = threading.Timer(OVERLAY_BACK_S, self._show_overlay)
+                    timer.daemon = True
+                    self._bring_back = timer
+                    timer.start()
+
+    def _hide_overlay(self, hide: Callable[[bool], bool]) -> None:
+        """Hide the overlay, and wait until it has left the picture."""
+        try:
+            shown = self.grab()
+        except Exception:
+            shown = None
+        t1 = time.monotonic()
+        self._overlay_gone = hide(True)
+        if not self._overlay_gone:
+            return
+        time.sleep(0.03)
+        while shown is not None and time.monotonic() - t1 < OVERLAY_GONE_S:
+            # It takes about 50 ms; what has changed sooner is something else
+            if not self.still(shown, self.grab()) and time.monotonic() - t1 > 0.045:
+                return
+            time.sleep(0.005)
+        time.sleep(max(0.0, OVERLAY_GONE_S - (time.monotonic() - t1)))
+
+    def _show_overlay(self) -> None:
+        with self._clean_lock:
+            if self._clean_depth or self._bring_back is None or threading.current_thread() is not self._bring_back:
+                return  # another picture is being taken
+            self._bring_back, self._overlay_gone = None, False
+            if self.hide_own_windows:
+                self.hide_own_windows(False)
 
     def set_private_app(self, app_name: str | None) -> None:
         with self._lock:
@@ -198,6 +237,8 @@ class ScreenCapturer:
         else:
             img, sx, sy, sw, sh = self._capture_raw()
 
+        raw = img  # only compared with later pictures, never sent
+
         # Private Mode (fail-closed): black out everything except the chosen app's windows
         with self._lock:
             private_app = self.private_app
@@ -232,8 +273,9 @@ class ScreenCapturer:
         else:
             self.last_hidden = []
 
-        thumb = _thumbnail_gray(img)
+        thumb = small_picture(img)
         with self._lock:
+            self._last_raw = raw
             ratio = _diff_ratio(self._last_thumb, thumb)
             if not force and ratio < min_diff:
                 return None
@@ -273,13 +315,15 @@ class ScreenCapturer:
         return self._capture_raw()[0]
 
     @staticmethod
-    def text_appeared(idle_a: Image.Image, idle_b: Image.Image, after: Image.Image) -> bool:
-        """Did typing change anything, ignoring areas that were already animating between the idle shots?"""
+    def text_appeared(
+        idle_a: Image.Image, idle_b: Image.Image, after: Image.Image, *, since: Image.Image | None = None
+    ) -> bool:
+        """Did anything change since `idle_b` (or `since`), ignoring areas already animating between the idle shots?"""
 
         def diff(a: Image.Image, b: Image.Image) -> Image.Image:
             return ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0)
 
-        changed = diff(idle_b, after)
+        changed = diff(since or idle_b, after)
         moving = diff(idle_a, idle_b)
         # A blinking caret sits right where the text will appear, so its surroundings must count
         if moving.histogram()[255] > 60 and (busy := moving.getbbox()):
@@ -290,14 +334,14 @@ class ScreenCapturer:
         return changed.histogram()[255] > 60  # more than a blinking caret
 
     @staticmethod
-    def still(a: Image.Image, b: Image.Image) -> bool:
+    def still(a: Image.Image, b: Image.Image, pixels: int = 60) -> bool:
         """No more movement between two shots than a blinking caret."""
         diff = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0)
-        return diff.histogram()[255] <= 60
+        return diff.histogram()[255] <= pixels
 
     def thumbnail(self) -> Image.Image:
         with self.clean():
-            return _thumbnail_gray(self._capture_raw()[0])
+            return small_picture(self._capture_raw()[0])
 
     @staticmethod
     def changed(before: Image.Image, after: Image.Image) -> bool:
@@ -310,13 +354,195 @@ class ScreenCapturer:
         """Block until the screen stops changing, so the next screenshot isn't a half-loaded page."""
         t0 = time.monotonic()
         time.sleep(min_s)
-        prev = _thumbnail_gray(self._capture_raw()[0])
+        prev = small_picture(self._capture_raw()[0])
         while time.monotonic() - t0 < max_s and not should_stop():
             time.sleep(0.15)
-            cur = _thumbnail_gray(self._capture_raw()[0])
+            cur = small_picture(self._capture_raw()[0])
             if _diff_ratio(prev, cur) < 0.004:
                 return
             prev = cur
+
+    def wait_for_reaction(self, before: Image.Image | None, max_s: float) -> None:
+        """Wait `max_s`, or less if a dialog, menu or new content has appeared since `before` and stands still."""
+        until = time.monotonic() + max_s
+        try:
+            prev = None
+            while time.monotonic() < until - 0.05:
+                time.sleep(0.05)
+                cur = self.grab()
+                if (
+                    before is not None
+                    and prev is not None
+                    and self.still(prev, cur)
+                    and _diff_ratio(before, small_picture(cur)) >= RESULT_RATIO
+                    and (self.hide_own_windows is None or _diff_ratio(before, self.thumbnail()) >= RESULT_RATIO)
+                ):
+                    return
+                prev = cur
+        except Exception:
+            pass
+        time.sleep(max(0.0, until - time.monotonic()))
+
+    def _strip(self, area: tuple[int, int, int, int] | None) -> tuple[Image.Image, Image.Image | None]:
+        """The screen, and the part of it at `area` (desktop coordinates)."""
+        img, sx, sy, sw, sh = self._capture_raw()
+        if area is None or not sw or not sh:
+            return img, None
+        fx, fy = img.width / sw, img.height / sh
+        x, y, w, h = area
+        box = (
+            max(0, round((x - sx) * fx)),
+            max(0, round((y - sy) * fy)),
+            min(img.width, round((x - sx + w) * fx)),
+            min(img.height, round((y - sy + h) * fy)),
+        )
+        return img, img.crop(box).convert("L") if box[2] > box[0] and box[3] > box[1] else None
+
+    def wait_for_result(
+        self,
+        before: Image.Image | None,
+        *,
+        give_up_s: float,
+        max_s: float,
+        tabs: tuple[int, int, int, int] | None = None,
+        new_title: Callable[[], bool] = lambda: False,
+        should_stop: Callable[[], bool] = lambda: False,
+        since: float | None = None,
+        peek_s: float | None = None,
+    ) -> str:
+        """Block until the last action has shown its result, and no longer. Says why it ended.
+
+        `before` is the screen just before the action. A pressed button or a focus ring is not a result yet: with
+        no more than that, this waits until `give_up_s`. `tabs` is where a browser shows its tabs: a tab that is
+        loading has a turning circle, so nothing is ready while something moves there (at most until `max_s`).
+
+        With `peek_s`, a screen that stands perfectly still after that time is reported as "peek": the caller may
+        start on it, but has to `watch` it, because the result may still come.
+        """
+        t0 = since if since is not None else time.monotonic()
+        prev_img, prev_tabs = self._strip(tabs)
+        prev = small_picture(prev_img)
+        loaded = False
+        still_since = time.monotonic()
+        result_at: float | None = None
+        while not should_stop():
+            time.sleep(0.05)
+            img, cur_tabs = self._strip(tabs)
+            cur, now = small_picture(img), time.monotonic()
+            loading = False
+            if prev_tabs is not None and cur_tabs is not None and prev_tabs.size == cur_tabs.size:
+                moved = ImageChops.difference(prev_tabs, cur_tabs).point(lambda v: 255 if v > 24 else 0)
+                loading = moved.histogram()[255] > 6
+            loaded = loaded or loading
+            motionless = self.still(prev_img, img)
+            prev_img = img
+            if loading or _diff_ratio(prev, cur) >= 0.004:
+                still_since = now
+            prev, prev_tabs = cur, cur_tabs
+            if now - t0 >= max_s:
+                return "time"
+            if peek_s is not None and motionless and not loading:
+                if before is not None and _diff_ratio(before, cur) >= RESULT_RATIO:
+                    if self.hide_own_windows is None or _diff_ratio(before, self.thumbnail()) >= RESULT_RATIO:
+                        return "peek at the result"
+                elif now - t0 >= peek_s and (not loaded or now - still_since >= 0.1):
+                    return "peek"  # also after loading: the new page may look much like the old one
+            if now - still_since < STILL_S:
+                # A page full of adverts never comes to rest
+                if result_at is not None and now - result_at > 1.2:
+                    return "result, still moving"
+                continue
+            if result_at is None and before is not None and _diff_ratio(before, cur) >= RESULT_RATIO:
+                # The companion may have moved there, so look again without it
+                if self.hide_own_windows is None or _diff_ratio(before, self.thumbnail()) >= RESULT_RATIO:
+                    result_at = now
+            if result_at is not None or new_title():
+                return "result"
+            if now - t0 >= give_up_s:
+                return "no result"
+        return "stopped"
+
+    def watch(
+        self,
+        until: float,
+        *,
+        tabs: tuple[int, int, int, int] | None = None,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> bool:
+        """Has the screen moved on from the last captured frame, at any time up to `until` (monotonic)?"""
+        seen = self._last_raw
+        if seen is None:
+            return False
+        small, prev_tabs = small_picture(seen), None
+        while not should_stop():
+            time.sleep(0.1)
+            img, cur_tabs = self._strip(tabs)
+            if prev_tabs is not None and cur_tabs is not None and prev_tabs.size == cur_tabs.size:
+                moved = ImageChops.difference(prev_tabs, cur_tabs).point(lambda v: 255 if v > 24 else 0)
+                if moved.histogram()[255] > 6:
+                    return True  # the tab has begun to load something
+            prev_tabs = cur_tabs
+            over = time.monotonic() >= until
+            # Something small is looked for once, at the end: then the overlay has to be hidden for it
+            if _diff_ratio(small, small_picture(img)) >= 0.004 or (over and not self.still(seen, img, LATE_PIXELS)):
+                if self.hide_own_windows is None:
+                    return True
+                with self.clean():
+                    if not self.still(seen, self.grab(), LATE_PIXELS):
+                        return True
+            if over:
+                return False
+        return False
+
+    def wait_for_change(
+        self,
+        max_s: float,
+        *,
+        since_frame: bool = False,
+        arrived: Callable[[], bool] = lambda: False,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> str:
+        """Wait up to `max_s`, but only until something new has appeared and stands still, or `arrived`.
+        What already moves at the start (a spinner, a video) does not count. Returns what ended it, or "".
+        With `since_frame`, new is what the last captured frame did not show yet, even if it came before this."""
+        t0 = time.monotonic()
+
+        def left() -> float:
+            return max_s - (time.monotonic() - t0)
+
+        def pause(s: float) -> None:
+            time.sleep(max(0.0, min(s, left())))
+
+        with self.clean():
+            idle_a = self.grab()
+        pause(0.4)
+        with self.clean():
+            idle_b = self.grab()
+        if not self.still(idle_a, idle_b):
+            pause(0.4)
+            with self.clean():
+                idle_c = self.grab()
+            if self.still(idle_b, idle_c):
+                idle_a = idle_b  # it changed once, so that was no spinner
+        seen = self._last_raw if since_frame else None
+        prev, still_since, checked = idle_b, time.monotonic(), 0.0
+        while left() > 0 and not should_stop():
+            pause(0.2)
+            if arrived():
+                return "a download finished"
+            cur, now = self.grab(), time.monotonic()
+            if self.text_appeared(idle_a, idle_b, cur, since=prev):
+                still_since = now
+            prev = cur
+            if now - still_since < 0.6 or now - t0 < 1.0 or now - checked < 0.8:
+                continue
+            if self.text_appeared(idle_a, idle_b, cur, since=seen):
+                checked = now
+                with self.clean():  # it may have been the companion that moved
+                    cur = self.grab()
+                if self.text_appeared(idle_a, idle_b, cur, since=seen):
+                    return "the screen changed"
+        return ""
 
     def latest(self, max_age_s: float = 1.5) -> Frame:
         """Return a fresh cached frame from the ring buffer, or capture immediately."""
@@ -348,6 +574,20 @@ class ScreenCapturer:
             captured_at=time.time(),
             private_app=frame.private_app,
         )
+
+    @staticmethod
+    def covered(before: Image.Image, img: Image.Image, sx: int, sy: int, area: tuple[int, int, int, int]) -> bool:
+        """Has something opened over this place since `before`, even something as pale as the page itself?
+
+        Neither picture is compressed, so a small difference in colour is enough. It has to be a solid area: browsers redraw the edges of letters a little differently when something near them changes."""
+        cx, cy, cw, ch = area
+        if before.size != img.size or cw <= 0 or ch <= 0:
+            return False
+        rx, ry = img.width / cw, img.height / ch
+        box = tuple(round(v) for v in ((sx - 16 - cx) * rx, (sy - 16 - cy) * ry, (sx + 16 - cx) * rx, (sy + 16 - cy) * ry))
+        diff = ImageChops.difference(before.crop(box).convert("RGB"), img.crop(box).convert("RGB")).convert("L")
+        solid = diff.point(lambda v: 255 if v > 4 else 0).filter(ImageFilter.MinFilter(5))
+        return solid.histogram()[255] > 0.08 * diff.width * diff.height
 
     @staticmethod
     def patch_changed(

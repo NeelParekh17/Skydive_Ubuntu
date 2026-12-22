@@ -6,8 +6,8 @@ import time
 
 import pytest
 
-from skydive.audio.spoken import MAX_CHARS, spoken_result
-from skydive.audio.tts import LocalSpeaker, _pick_lang, parse_voice_spec
+from skydive.audio.spoken import MAX_ANSWER_CHARS, MAX_CHARS, spoken_result
+from skydive.audio.tts import FIRST_PIECE_CHARS, PIECE_CHARS, LocalSpeaker, _pick_lang, parse_voice_spec, split_for_speech
 from skydive.config import Config
 
 
@@ -32,8 +32,9 @@ from skydive.config import Config
         ((False, "Stopped by user"), {"stop_reason": "Stopped by user"}, ""),
         ((True, "Your OTP is 483920."), {"seconds": 9}, "Done. See the screen."),
         ((True, "x", "Which folder do you mean?"), {"by_voice": True}, "Which folder do you mean?"),
-        ((True, "x", "## Usage\n- **Weekly**: 81%\n- Daily: 90%"), {"by_voice": True}, "Weekly: 81%."),
-        ((True, "x", "Long text. More text."), {"by_voice": True, "said": "You have 81% left."}, "You have 81% left."),
+        ((True, "x", "## Usage\n- **Weekly**: 81%\n- Daily: 90%"), {"by_voice": True}, "Weekly: 81%. Daily: 90%"),
+        ((True, "x", "Long text. More text."), {"by_voice": True, "said": "Here it is."}, "Long text. More text."),
+        ((True, "x"), {"by_voice": True, "said": "You have 81% left."}, "You have 81% left."),
         ((True, "x", "An answer."), {"by_voice": False, "seconds": 9}, ""),
         ((True, "x", "Searched for this and/or that."), {"by_voice": True}, "Searched for this and/or that."),
     ],
@@ -42,8 +43,8 @@ def test_spoken_result(args, kw, line):
     assert spoken_result(*args, **kw) == line
 
 
-def test_spoken_result_is_short():
-    assert len(spoken_result(True, "x", "word " * 200, by_voice=True)) <= MAX_CHARS + 1
+def test_only_answers_are_long():
+    assert len(spoken_result(True, "x", by_voice=True, said="word " * 200)) <= MAX_CHARS + 1
     assert len(spoken_result(False, "word " * 200)) <= MAX_CHARS
 
 
@@ -258,7 +259,83 @@ def test_a_quoted_question_in_a_list_is_not_asked_aloud():
 def test_a_date_is_not_a_path():
     """Was spoken as "2 unread messages, 2026): 8."."""
     answer = "There is 1 unread chat (2 unread messages, 11/14/2026).\n- 8:29 AM: hello"
-    assert spoken_result(True, answer, answer, by_voice=True) == "There is 1 unread chat (2 unread messages, 11/14/2026)."
+    assert spoken_result(True, answer, answer, by_voice=True) == (
+        "There is 1 unread chat (2 unread messages, 11/14/2026). 8:29 AM: hello"
+    )
     from skydive.audio.spoken import speakable
 
     assert speakable("Saved to /home/me/a/report.pdf") == "Saved to report.pdf"
+
+
+def test_an_answer_is_read_to_its_end():
+    """Of 17 mails only "You received 17 emails yesterday (Monday, Dec 21): Fee & Academic Notices: 17:54 / 17." was said."""
+    mails = "\n".join(f"• 17:{n} – Gen. Sec. Acad. Affairs (PG): Notice number {n}" for n in range(10, 27))
+    line = spoken_result(True, "x", f"You received 17 emails yesterday (Monday, Dec 21):\n\nNotices:\n{mails}", by_voice=True)
+    assert line.startswith("You received 17 emails") and line.endswith("Notice number 26")
+    assert all(f"Notice number {n}" in line for n in range(10, 27))
+
+    endless = spoken_result(True, "x", "This is a sentence. " * 1000, by_voice=True)
+    assert len(endless) < MAX_ANSWER_CHARS + 50 and endless.endswith("a sentence. The rest is on the screen.")
+
+
+def test_pieces_hold_the_whole_text():
+    text = "You have mail from Prof. Rao about the exam. " * 30 + "x" * 500 + " end"
+    pieces = split_for_speech(text)
+    assert "".join("".join(pieces).split()) == "".join(text.split())
+    assert len(pieces[0]) <= FIRST_PIECE_CHARS and all(len(p) <= PIECE_CHARS for p in pieces)
+    assert not any(p.endswith("Prof.") for p in pieces)
+    assert split_for_speech("Done.") == ["Done."] and split_for_speech(" ") == []
+
+
+@pytest.fixture
+def long_speech(tmp_path, monkeypatch):
+    """A speaker whose "sound" is the text itself; the file shows what was heard."""
+    import skydive.audio.tts as tts_mod
+
+    heard = tmp_path / "heard"
+    heard.touch()
+    monkeypatch.setattr(tts_mod, "kokoro_available", lambda _d=None: True)
+    monkeypatch.setattr(tts_mod, "synthesize_kokoro_pcm", lambda text, **_kw: (f"{text}|".encode(), 24000))
+    monkeypatch.setattr(tts_mod, "_find_audio_player", lambda *_: ["sh", "-c", f"sleep 0.1; cat >> {heard}"])
+    text = " ".join(f"This is sentence number {n}." for n in range(60))
+    return LocalSpeaker(enabled=True), text, lambda: heard.read_text().replace("|", " ").strip()
+
+
+def _until_quiet(sp):
+    deadline = time.monotonic() + 15.0
+    while sp.speaking and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not sp.speaking
+
+
+def test_a_long_text_is_said_in_full_and_in_order(long_speech):
+    sp, text, heard = long_speech
+    sp.speak(text)
+    time.sleep(0.3)
+    assert sp.speaking and "number 59" not in sp.text  # only what is heard about now, or "stop" in it would hide the user's
+    _until_quiet(sp)
+    assert heard() == text
+
+
+def test_after_a_noise_all_the_rest_is_said(long_speech):
+    sp, text, heard = long_speech
+    sp.speak(text)
+    time.sleep(0.35)
+    sp.interrupt()
+    assert not sp.speaking
+    time.sleep(0.2)
+    assert "number 59" not in heard()
+    sp.resume()
+    assert sp.speaking
+    _until_quiet(sp)
+    assert all(f"number {n}." in heard() for n in range(60))
+
+
+def test_stop_ends_a_long_text_for_good(long_speech):
+    sp, text, heard = long_speech
+    sp.speak(text)
+    time.sleep(0.3)
+    sp.stop()
+    sp.resume()
+    time.sleep(0.5)
+    assert not sp.speaking and "number 59" not in heard()

@@ -17,15 +17,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import gc
 import glob
 import io
 import os
 import re
+import subprocess
 import sys
 import threading
+import time
 import wave
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import httpx
 
@@ -74,6 +77,124 @@ def _preload_nvidia_cuda_libs() -> None:
                     ctypes.CDLL(so_file, mode=ctypes.RTLD_GLOBAL)
                 except OSError:
                     continue
+
+
+RETRY_EVERY_S = 10.0  # how often a model that had to go to the processor looks for room on the graphics card
+RETRY_AFTER_FAILURE_S = 300.0
+on_device_change: Callable[[str], None] | None = None  # told "cpu" if the graphics card had no room, "cuda" once it has
+_WARMING: threading.Thread | None = None
+
+
+def gpu_free_mb() -> int | None:
+    """Free memory of the graphics card, None if unknown."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout  # fmt: skip
+        return int(out.split()[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def current_device() -> str:
+    """Where the loaded speech model runs: "cuda", "cpu", or "" if none is loaded."""
+    entry = next(iter(list(_MODEL_CACHE.values())), None)
+    return entry[1] if entry else ""
+
+
+def _tell_device(dev: str) -> None:
+    if on_device_change is not None:
+        try:
+            on_device_change(dev)
+        except Exception:
+            pass
+
+
+def give_back_memory() -> None:
+    """Return what dropped models used to the system; without this much of it stays with the process."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def wait_until_warm(timeout: float = 60.0) -> None:
+    """Wait for a speech model that is being loaded. It gains far more from the graphics card than the voice does, so
+    it must get its place there first."""
+    if (thread := _WARMING) is not None and thread is not threading.current_thread():
+        thread.join(timeout)
+
+
+class _LocalModel:
+    """A speech model that runs on the graphics card, or on the processor for as long as there is no room."""
+
+    active_device = "cpu"
+    gpu_mb = 1000  # free graphics memory it needs
+
+    def _cache_key(self) -> str:
+        raise NotImplementedError
+
+    def _has_gpu(self) -> bool:
+        raise NotImplementedError
+
+    def _load(self, dev: str) -> Any:
+        raise NotImplementedError
+
+    def _load_cuda(self) -> Any | None:
+        try:
+            return self._load("cuda")
+        except Exception:
+            return None
+
+    def _get_model(self) -> Any:
+        key = self._cache_key()
+        no_room = False
+        with _MODEL_LOCK:
+            cached = _MODEL_CACHE.get(key)
+            if cached is None:
+                _preload_nvidia_cuda_libs()
+                has_gpu = self._has_gpu()
+                model, dev = (self._load_cuda() if has_gpu else None), "cuda"
+                if model is None:
+                    model, dev, no_room = self._load("cpu"), "cpu", has_gpu
+                cached = _MODEL_CACHE[key] = (model, dev, object())
+                if no_room:
+                    threading.Thread(
+                        target=self._move_to_gpu, args=(key, cached[2]), name="skydive-stt-gpu", daemon=True
+                    ).start()
+        self.active_device = cached[1]
+        if no_room:
+            _tell_device("cpu")
+        return cached[0]
+
+    def _move_to_gpu(self, key: str, token: object) -> None:
+        """The card may only have been full when the model was loaded. Speech goes on meanwhile."""
+
+        def current() -> bool:
+            return (entry := _MODEL_CACHE.get(key)) is not None and entry[2] is token
+
+        wait = RETRY_EVERY_S
+        while True:
+            time.sleep(wait)
+            if not current():
+                return
+            wait = RETRY_EVERY_S
+            free = gpu_free_mb()
+            if free is not None and free < self.gpu_mb:
+                continue
+            model = self._load_cuda()
+            if model is None:
+                wait = RETRY_AFTER_FAILURE_S
+                continue
+            with _MODEL_LOCK:
+                if not current():
+                    return
+                _MODEL_CACHE[key] = (model, "cuda", object())
+            give_back_memory()
+            _tell_device("cuda")
+            return
 
 
 def pcm_to_wav(pcm: bytes, rate: int = 16000) -> bytes:
@@ -129,76 +250,61 @@ class STTBackend(Protocol):
     async def transcribe(self, pcm: bytes, rate: int = 16000) -> str: ...
 
 
-class ParakeetOnnxSTT:
+class ParakeetOnnxSTT(_LocalModel):
     """NVIDIA Parakeet TDT 0.6B int8 via onnx-asr (~180 ms on CPU, even faster with CUDA)."""
 
     MODEL_MAP = {
         "v3": "nemo-parakeet-tdt-0.6b-v3",
         "v2": "nemo-parakeet-tdt-0.6b-v2",
     }
+    gpu_mb = 1800
 
     def __init__(self, version: str = "v3"):
         self.version = (version or "v3").strip().lower()
         self.model_id = self.MODEL_MAP.get(self.version, "nemo-parakeet-tdt-0.6b-v3")
         self.name = f"parakeet:{self.version}"
-        self.active_device = "cpu"
 
-    def _get_model(self):
-        cache_key = f"onnx:{self.model_id}"
-        with _MODEL_LOCK:
-            cached = _MODEL_CACHE.get(cache_key)
-            if cached is not None:
-                self.active_device = cached[1]
-                return cached[0]
-            _preload_nvidia_cuda_libs()
-            try:
-                import onnx_asr
-                import onnxruntime as ort
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Parakeet local STT requires `onnx-asr` and `onnxruntime`. "
-                    "Install with: `uv pip install --python .venv/bin/python onnx-asr`"
-                ) from exc
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = min(_CPU_THREADS, os.cpu_count() or 1)
-            opts.log_severity_level = 3
-            avail = ort.get_available_providers()
-            has_gpu = "CUDAExecutionProvider" in avail
-            if has_gpu:
-                try:
-                    import ctranslate2
+    def _cache_key(self) -> str:
+        return f"onnx:{self.model_id}"
 
-                    has_gpu = ctranslate2.get_cuda_device_count() > 0
-                except Exception:
-                    pass
-            model = None
-            dev = "cpu"
-            if has_gpu:
-                try:
-                    import numpy as np
+    def _has_gpu(self) -> bool:
+        try:
+            import onnxruntime as ort
 
-                    cand = onnx_asr.load_model(
-                        self.model_id,
-                        quantization="int8",
-                        sess_options=opts,
-                        providers=["CUDAExecutionProvider"],
-                    )
-                    cand.recognize(np.zeros(8000, dtype=np.float32), sample_rate=16000)
-                    model = cand
-                    dev = "cuda"
-                except Exception:
-                    model = None
-            if model is None:
-                model = onnx_asr.load_model(
-                    self.model_id,
-                    quantization="int8",
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
-                dev = "cpu"
-            self.active_device = dev
-            _MODEL_CACHE[cache_key] = (model, dev)
-            return model
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                return False
+        except ImportError:
+            return False  # _load says what is missing
+        try:
+            import ctranslate2
+
+            return ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            return True
+
+    def _load(self, dev: str) -> Any:
+        try:
+            import onnx_asr
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise RuntimeError(
+                "Parakeet local STT requires `onnx-asr` and `onnxruntime`. "
+                "Install with: `uv pip install --python .venv/bin/python onnx-asr`"
+            ) from exc
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(_CPU_THREADS, os.cpu_count() or 1)
+        opts.log_severity_level = 3
+        model = onnx_asr.load_model(
+            self.model_id,
+            quantization="int8",
+            sess_options=opts,
+            providers=["CUDAExecutionProvider" if dev == "cuda" else "CPUExecutionProvider"],
+        )
+        if dev == "cuda":
+            import numpy as np
+
+            model.recognize(np.zeros(8000, dtype=np.float32), sample_rate=16000)
+        return model
 
     def _transcribe_sync(self, pcm: bytes, rate: int) -> str:
         audio = _pcm_to_float32_16k(pcm, rate)
@@ -220,58 +326,44 @@ class ParakeetOnnxSTT:
         return await asyncio.to_thread(self._transcribe_sync, pcm, rate)
 
 
-class LocalFasterWhisperSTT:
+class LocalFasterWhisperSTT(_LocalModel):
     """Offline faster-whisper STT (auto-uses CUDA GPU if cuBLAS/cuDNN present, else 4-thread CPU int8)."""
 
     def __init__(self, model_size: str = "tiny.en", language: str = ""):
         self.model_size = (model_size or "tiny.en").strip()
         self.language = language.strip().lower()
         self.name = f"local:{self.model_size}"
-        self.active_device = "cpu"
+        self.large = "large" in self.model_size or "turbo" in self.model_size
+        self.gpu_mb = 1300 if self.large else 1000  # large-v3-turbo takes about 1000
 
-    def _get_model(self):
-        cache_key = f"fw:{self.model_size}"
-        with _MODEL_LOCK:
-            cached = _MODEL_CACHE.get(cache_key)
-            if cached is not None:
-                self.active_device = cached[1]
-                return cached[0]
-            _preload_nvidia_cuda_libs()
-            try:
-                import ctranslate2
-                from faster_whisper import WhisperModel
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Local Whisper STT requires `faster-whisper`. Install with: "
-                    "`uv pip install --python .venv/bin/python faster-whisper`"
-                ) from exc
+    def _cache_key(self) -> str:
+        return f"fw:{self.model_size}"
 
-            model = None
-            dev = "cpu"
-            # Try NVIDIA CUDA GPU first if available & runtime libraries are present
-            if ctranslate2.get_cuda_device_count() > 0:
-                try:
-                    import numpy as np
+    def _has_gpu(self) -> bool:
+        try:
+            import ctranslate2
+        except ImportError:
+            return False  # _load says what is missing
+        return ctranslate2.get_cuda_device_count() > 0
 
-                    # Large models: int8 weights halve GPU memory with no audible loss on short commands
-                    ctype = "int8_float16" if "large" in self.model_size or "turbo" in self.model_size else "float16"
-                    cand = WhisperModel(self.model_size, device="cuda", compute_type=ctype)
-                    list(cand.transcribe(np.zeros(8000, dtype=np.float32), beam_size=1, vad_filter=False)[0])
-                    model = cand
-                    dev = "cuda"
-                except Exception:
-                    model = None
-            if model is None:
-                model = WhisperModel(
-                    self.model_size,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=min(_CPU_THREADS, os.cpu_count() or 1),
-                )
-                dev = "cpu"
-            self.active_device = dev
-            _MODEL_CACHE[cache_key] = (model, dev)
-            return model
+    def _load(self, dev: str) -> Any:
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Local Whisper STT requires `faster-whisper`. Install with: "
+                "`uv pip install --python .venv/bin/python faster-whisper`"
+            ) from exc
+        if dev == "cpu":
+            return WhisperModel(
+                self.model_size, device="cpu", compute_type="int8", cpu_threads=min(_CPU_THREADS, os.cpu_count() or 1)
+            )
+        import numpy as np
+
+        # Large models: int8 weights halve GPU memory with no audible loss on short commands
+        model = WhisperModel(self.model_size, device="cuda", compute_type="int8_float16" if self.large else "float16")
+        list(model.transcribe(np.zeros(8000, dtype=np.float32), beam_size=1, vad_filter=False)[0])
+        return model
 
     def _transcribe_sync(self, pcm: bytes, rate: int) -> str:
         audio = _pcm_to_float32_16k(pcm, rate)
@@ -470,6 +562,7 @@ def get_stt(spec: str | None = None, config: Config | None = None) -> STTBackend
 
 def preload_stt(spec: str | None = None, config: Config | None = None) -> None:
     """Pre-load & warm local offline speech model on a background thread at app startup."""
+    global _WARMING
     try:
         backend = get_stt(spec, config)
     except Exception:
@@ -482,4 +575,5 @@ def preload_stt(spec: str | None = None, config: Config | None = None) -> None:
             except Exception:
                 pass
 
-        threading.Thread(target=_bg, name="skydive-stt-warmup", daemon=True).start()
+        _WARMING = threading.Thread(target=_bg, name="skydive-stt-warmup", daemon=True)
+        _WARMING.start()

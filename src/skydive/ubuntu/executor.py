@@ -18,6 +18,8 @@ import subprocess
 import time
 from typing import Any, Callable
 
+from PIL import Image
+
 from .. import coding
 from ..commands import GUIDE_VERBS, NOTCH_UNIT, Command
 from ..instant import is_browser
@@ -35,17 +37,23 @@ from .apps import (
     open_target,
     work_window,
 )
-from .atspi import AtspiBridge
-from .capture import ScreenCapturer
+from .atspi import AtspiBridge, window_origin_wayland
+from .capture import ScreenCapturer, small_picture
 from .cdp import CdpBridge
+from .downloads import new_downloads
 from .env import has_desktop, is_wayland
 from .github import UploadError, execute_upload, find_folder, plan_upload
 from .keys import combo_to_xdotool, to_x11_keysym_name
 from .portal import PortalInput, PortalUnavailable
 from .shell import ASKPASS_TITLE, is_terminal, needs_admin, run_shell
+from .fields import Field, FieldReader, missing_end
 from .windows import close_window, describe_window, find_one, is_app
 
-TYPED_LOOKS_S = (0.1,) * 10 + (0.5, 0.7, 0.9)  # pauses between looks for typed text, see _type_and_check
+LOST_FOCUS = (
+    "another window took the keyboard for a moment while typing, so some of the text may be missing. "
+    "Look at the field. If the text is not complete, select everything in it and type the whole text again"
+)
+TYPED_LOOKS_S = (0.03,) * 20 + (0.4, 0.5, 0.7, 0.9)  # pauses between looks for typed text, see _type_and_check
 # Real mouse or keyboard input in Drive mode: waits while the user is using the mouse
 INPUT_VERBS = frozenset({"move", "click", "double", "drag", "scroll", "type", "press", "hold"})
 # Actions that can make an app open another window
@@ -206,8 +214,18 @@ class UbuntuExecutor:
         self.should_stop: Callable[[], bool] = lambda: False
         # Window the model looked at; the first input of a turn must land there (see pin_window)
         self._pinned_xid = 0
+        self.before_action: Image.Image | None = None  # small picture from just before the last action
+        # `wait` ends once something has changed; only the planner sets this, a script gets the time it asked for
+        self.short_waits = False
+        self.nothing_done = False  # nothing was done since the model's last look, so all that is new since then counts
         self._seen_xids: set[int] | None = None  # windows from before the last actions, see raise_opened_window
         self._acted_on: RunningWindow | None = None
+        self.fields = FieldReader(off=fake)
+        self._typed_in: int | None = None  # number of the field that the command before this one typed into
+        # The screen before the click into the field that is being filled in, and where the mouse was then
+        self._before_field: tuple[Image.Image, tuple[int, int]] | None = None
+        self._field_frame: Frame | None = None  # what the model saw when it chose that click
+        self._unreadable: set[int] = set()  # apps whose fields do not say what is really in them
         self._refused_at: tuple[int, int] | None = None  # a click that was held back, see _target_changed
         self.last_scroll: tuple[float, int, int] | None = None
 
@@ -331,14 +349,28 @@ class UbuntuExecutor:
             and self._xtest.available
         )
 
-    def _target_changed(self, frame: Frame, sx: int, sy: int, img: Any, area: tuple[int, int, int, int]) -> bool:
-        """Is something else at this place now than in the picture the model saw?"""
+    def _target_changed(
+        self, frame: Frame, sx: int, sy: int, img: Any, area: tuple[int, int, int, int], *, covered: Image.Image | None = None
+    ) -> bool:
+        """Is something else at this place now than in the picture the model saw?
+
+        `covered` is a picture from before the last field was filled in. Then also a pale list of suggestions that
+        has opened there since counts."""
         assert self.capturer is not None
         # A moving picture (a video) never looks the same twice: the stricter comparison refuses only once
         again = self._refused_at is not None and max(abs(sx - self._refused_at[0]), abs(sy - self._refused_at[1])) <= 40
         changed = self.capturer.patch_changed(frame, sx, sy, img, area, shape=not again)
+        if covered is not None and not again and not changed:
+            changed = self.capturer.covered(covered, img, sx, sy, area)
         self._refused_at = (sx, sy) if changed else None
         return changed
+
+    @staticmethod
+    def _screen_before(before: tuple[Image.Image, tuple[int, int]] | None, sx: int, sy: int) -> Image.Image | None:
+        """What this place looked like before, unless the mouse was there: buttons are shaded under the mouse."""
+        if before is None or max(abs(before[1][0] - sx), abs(before[1][1] - sy)) <= 60:
+            return None
+        return before[0]
 
     def pin_window(self, xid: int) -> None:
         self._pinned_xid = xid
@@ -346,6 +378,7 @@ class UbuntuExecutor:
     def forget_windows(self) -> None:
         """A new request: windows that opened before it are none of its business."""
         self._seen_xids, self._acted_on = None, None
+        self._typed_in = self._before_field = self._field_frame = None
 
     def _note_windows(self, verb: str) -> None:
         """Before an action: remember the open windows, so that one opened by it can be recognised."""
@@ -483,7 +516,94 @@ class UbuntuExecutor:
         ok, msg = self._press_combo_drive(["return"])
         return (True, f"opened {url} in the same {win.app_name} tab") if ok else (False, msg)
 
+    def _readable_field(self) -> Field | None:
+        """The text field that has the keyboard, if what it says about itself can be relied on."""
+        field = self.fields.field()
+        if field is None or not field.known or field.pid in self._unreadable:
+            return None
+        # Editors in a web page often take the keys with a tiny hidden field, and show the text elsewhere
+        if field.rect[2] < 40 or field.rect[3] < 12 or "\ufffc" in field.text:
+            return None
+        front = next((w for w in list_running_windows() if w.active), None)
+        return field if front is not None and front.pid == field.pid and not is_terminal(front.app_name) else None
+
+    def _type_into(self, start: Field, text: str) -> tuple[bool, str]:
+        """Type into a field that can be read, and read it back. An end that got lost is typed again."""
+        rest, before, lost = text, start.text, start.lost
+        for _ in range(3):
+            ok, msg = self._type_text_drive(rest)
+            if not ok:
+                return ok, msg
+            seen, since = before, time.monotonic()
+            while True:
+                now = self.fields.field()
+                if now is None or not now.known or now.number != start.number:
+                    if now is not None and now.lost == lost:
+                        return True, f"typed {len(text)} chars"  # e.g. a code field that jumps on to the next box
+                    if time.monotonic() - since > 0.6:
+                        return False, LOST_FOCUS
+                else:
+                    missing = missing_end(start.text, now.text, text)
+                    if missing == "":
+                        self._typed_in = now.number
+                        return True, f"typed {len(text)} chars"
+                    if now.text != seen:
+                        seen, since = now.text, time.monotonic()
+                    elif time.monotonic() - since > 0.6:  # nothing more is coming
+                        break
+                if self.should_stop():
+                    return False, "stopped while typing"
+                time.sleep(0.015)
+            if missing is None or (missing == text and now.lost == lost):
+                break  # not a moment without the keyboard, so typing again would not help
+            rest, before, lost = missing, now.text, now.lost
+        if now.lost == start.lost:
+            self._unreadable.add(start.pid)  # from now on the picture decides
+        return False, (
+            "the field with the keyboard does not contain all of the typed text. Look at where the text went. "
+            "If the field is wrong, click it, select everything in it and type the whole text again"
+        )
+
     def _type_and_check(self, text: str) -> tuple[bool, str]:
+        self._typed_in = None
+        if isinstance(self._xtest, PortalInput):
+            self._xtest.wake_keyboard()  # the first key of a session makes the window lose the keyboard for a moment
+        if "\n" not in text and "\t" not in text and (field := self._readable_field()):
+            return self._type_into(field, text)
+        start = self.fields.field()
+        ok, msg = self._type_and_look(text)
+        if ok and start is not None and "\n" not in text:
+            end = self.fields.field()
+            if end is not None and end.lost != start.lost:
+                return False, LOST_FOCUS
+        return ok, msg
+
+    def _enter_field(self, sx: int, sy: int) -> bool:
+        """Before a click that goes from one text field to another: move the keyboard there first.
+
+        A browser may have opened a list of suggestions over the other field, which would get the click. The list
+        closes when its field loses the keyboard. Returns whether there is another field at that place."""
+        field = self.fields.field()
+        if field is None or not field.known or field.number != self._typed_in:
+            return False
+        x, y, on_screen = sx, sy, not is_wayland()
+        if not on_screen:  # there, apps do not know where on the screen they are
+            title, *size = field.frame
+            if (origin := window_origin_wayland(field.pid, title, (size[0], size[1]))) is None:
+                return False
+            x, y = sx - origin[0], sy - origin[1]
+        if not self.fields.other_field_at(x, y, on_screen=on_screen) or not self.fields.focus_it():
+            return False
+        if not self.fields.it_has_focus(0.3):
+            return False
+        time.sleep(0.05)  # the list needs a moment to go away
+        return True
+
+    def _wait_for_change(self, max_s: float, **kw: Any) -> str:
+        with self.capturer.clean():  # the companion's movement must not look like something new
+            return self.capturer.wait_for_change(max_s, **kw)
+
+    def _type_and_look(self, text: str) -> tuple[bool, str]:
         """Type a few characters, make sure they show up, then type the rest."""
         probe = text[:12]
         if len(probe) < 4 or (isinstance(self._xtest, PortalInput) and not text.isascii()):  # pasted in one go
@@ -492,7 +612,7 @@ class UbuntuExecutor:
             idle_b = self.capturer.grab()
             for _ in range(5):  # a selection or focus ring from the command before may still be appearing
                 idle_a = idle_b
-                time.sleep(0.12)
+                time.sleep(0.06)
                 idle_b = self.capturer.grab()
                 if self.capturer.still(idle_a, idle_b):
                     break
@@ -515,7 +635,7 @@ class UbuntuExecutor:
             "If it is in the field after all, do not go on with it like that: select it and type the whole text again"
         )
 
-    def _type_text_drive(self, text: str, *, delay_ms: int = 12) -> tuple[bool, str]:
+    def _type_text_drive(self, text: str, *, delay_ms: int = 6) -> tuple[bool, str]:
         self._mark_synthetic()
         portal = self._xtest if isinstance(self._xtest, PortalInput) else None
         if portal and not text.isascii():
@@ -613,6 +733,21 @@ class UbuntuExecutor:
 
         # ---- Communication, memory, timing & Guide overlay shapes (work in all modes) ----
         if v == "wait":
+            if self.short_waits and a["ms"] >= 1500 and mode == Mode.DRIVE and not self.fake:
+                started = time.time()
+                try:
+                    why = await asyncio.to_thread(
+                        self._wait_for_change,
+                        a["ms"] / 1000.0,
+                        since_frame=self.nothing_done,
+                        arrived=lambda: bool(new_downloads(started)),
+                        should_stop=self.should_stop,
+                    )
+                    took = (time.perf_counter() - t0) * 1000
+                    said = f"waited {took:.0f}ms, then {why}" if why else f"waited {a['ms']}ms, nothing new appeared"
+                    return ExecResult(True, summary=said, duration_ms=took)
+                except Exception:
+                    a = {**a, "ms": max(0.0, a["ms"] - (time.perf_counter() - t0) * 1000)}  # no picture: just wait
             until = time.monotonic() + a["ms"] / 1000.0
             while (left := until - time.monotonic()) > 0 and not self.should_stop():
                 await asyncio.sleep(min(0.1, left))
@@ -1070,6 +1205,9 @@ class UbuntuExecutor:
             )
 
         # ---- Drive mode: real desktop input injection ----
+        before_field = self._before_field if frame is self._field_frame else None  # after a new look, all may differ
+        if v not in ("type", "press"):
+            self._before_field = None
         if self.fake:
             return ExecResult(
                 True,
@@ -1104,6 +1242,7 @@ class UbuntuExecutor:
             return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
 
         if v == "press":
+            self._typed_in = None
             ok, msg = self._press_combo_drive(a["keys"])
             return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)
 
@@ -1121,13 +1260,20 @@ class UbuntuExecutor:
             self._xtest.move(sx, sy)
             return ExecResult(True, summary=f"moved to ({sx},{sy})", duration_ms=(time.perf_counter() - t0) * 1000)
 
+        if v != "click":
+            self._typed_in = None
         if v == "click":
             sx, sy = frame.to_screen_coords(a["x"], a["y"])
+            one_left = a.get("button", "left") == "left" and int(a.get("count", 1)) == 1
+            entered = one_left and self._typed_in is not None and await asyncio.to_thread(self._enter_field, sx, sy)
+            self._typed_in = None
             if frame.jpeg and self.capturer is not None and not self.capturer.fake:
                 try:
                     with self.capturer.clean():
                         cur_img, cx, cy, cw, ch = self.capturer._capture_raw()
-                    if self._target_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
+                    self.before_action = small_picture(cur_img)
+                    self._before_field, self._field_frame = (cur_img, self.pointer_position()), frame
+                    if self._target_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch), covered=None if entered else self._screen_before(before_field, sx, sy)):
                         return ExecResult(
                             False,
                             error="target area changed on screen before click; look again",
@@ -1147,6 +1293,13 @@ class UbuntuExecutor:
                 self._mark_synthetic(pointer=True)
                 if cnt > 1:
                     await asyncio.sleep(0.05)
+            if entered and not await asyncio.to_thread(self.fields.it_has_focus, 0.4):
+                return ExecResult(
+                    False,
+                    error="the click did not reach that text field, something may be in front of it; look again",
+                    needs_vision=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
             return ExecResult(
                 True,
                 summary=f"clicked {btn} x{cnt} at ({sx},{sy})",
@@ -1159,6 +1312,7 @@ class UbuntuExecutor:
                 try:
                     with self.capturer.clean():
                         cur_img, cx, cy, cw, ch = self.capturer._capture_raw()
+                    self.before_action = small_picture(cur_img)
                     if self._target_changed(frame, sx, sy, cur_img, (cx, cy, cw, ch)):
                         return ExecResult(
                             False,

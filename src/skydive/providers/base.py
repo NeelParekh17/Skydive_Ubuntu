@@ -95,6 +95,11 @@ def blip_delay(exc: BaseException) -> float | None:
     return None
 
 
+def is_self_tool_abort(exc: BaseException) -> bool:
+    """True when a CLI provider was stopped for trying to use a tool of its own."""
+    return isinstance(exc, ProviderError) and "tried to use a tool of its own" in str(exc).lower()
+
+
 def is_usage_limit(exc: BaseException) -> bool:
     """True if the account has used up what the model's provider allows."""
     return isinstance(exc, ProviderError) and (exc.status == 429 or bool(_USAGE_LIMIT.search(str(exc))))

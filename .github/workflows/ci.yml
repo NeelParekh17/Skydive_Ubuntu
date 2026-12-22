@@ -107,7 +107,7 @@ jobs:
       - name: The wheel holds the files that are not Python
         run: |
           unzip -l dist/*.whl > files.txt
-          for f in gnome_extension/skydive@skydive-ubuntu/extension.js portal_helper.py ubuntu_20_tasks.json starter_workflows/; do
+          for f in gnome_extension/skydive@skydive-ubuntu/extension.js portal_helper.py field_helper.py ubuntu_20_tasks.json starter_workflows/; do
             grep -q "$f" files.txt || { echo "missing: $f"; exit 1; }
           done
       - name: Install, upgrade and remove the .deb

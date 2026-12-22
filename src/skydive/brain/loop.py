@@ -10,6 +10,8 @@ from dataclasses import dataclass, field, replace
 from typing import AsyncIterator, Awaitable, Callable
 
 from ..coding import delegate_line
+from PIL import Image
+
 from ..commands import MUTATING, Command, LineParser, Rejected, parse_line, quote
 from ..config import Config, data_dir
 from ..decide import Decider, get_decider
@@ -17,7 +19,7 @@ from ..instant import intent_to_command_line, is_browser, match_instant, normali
 from ..memory import MemoryStore
 from ..notes import AppNotesStore
 from ..providers import Provider, ProviderError, get_provider
-from ..providers.base import blip_delay, error_message
+from ..providers.base import blip_delay, error_message, is_self_tool_abort
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
 from ..safety.shield import PrivacyShield
@@ -62,7 +64,7 @@ _ABOUT_SCREEN = re.compile(
 
 # Work on files and repositories happens through run / upload, not through windows
 _FILE_TASK = re.compile(r"\b(?:folders?|files?|director(?:y|ies)|upload|push|commit|clone|git)\b", re.I)
-_POINTS_AT_SCREEN = re.compile(r"\b(?:screen|page|window|click|press|scroll|tab|here|selected|highlighted)\b", re.I)
+_POINTS_AT_SCREEN = re.compile(r"\b(?:browser|editor|(?:is|are) open|screen|page|window|click|press|scroll|tab|here|selected|highlighted)\b", re.I)
 
 
 LOCKED = "The screen is locked, so nothing was done."
@@ -85,7 +87,13 @@ _STRUCTURE_ROLES = frozenset({"group", "webarea", "window", "separator", "toolba
 
 
 _GAVE_UP = re.compile(r"\W*(?:sorry\W+)?(?:i\s+)?(?:can['’]?t|cannot|can not|couldn['’]?t|could not|(?:am |was |['’]m )?unable to)\b", re.I)
-_NO_SCREEN_VERBS = frozenset({"open", "close", "run", "upload"})
+PEEK_S = 0.3  # a page that stands still this long after a click is sent to the model, see _Watch
+TAB_BAR_H = 44  # height of a browser's row of tabs
+_ASKS_TO_WAIT = re.compile(r"\b(?:wait|pause|seconds?|secs?|minutes?|mins?)\b", re.I)  # then a wait lasts as long as it says
+# After these, the next look has to wait for what they bring up
+_SHOWS_RESULT = frozenset({"open", "click", "double", "press", "el_press", "el_double", "el_right_click", "el_select"})
+_NO_SCREEN_VERBS = frozenset({"open", "close", "run", "upload", "switch"})
+_CHANGES = MUTATING | {"switch"}  # `open` counts as "switch" if the window was already there, so nothing has to load
 _FORM_INPUT_ROLES = frozenset(
     {"combobox", "textfield", "textarea", "searchfield", "entry", "incrementor", "spinbutton", "slider"}
 )
@@ -120,6 +128,18 @@ def tree_needs_vision(elements: ElementTable) -> bool:
 def _work_app_name() -> str:
     win = work_window()
     return win.app_name if win else ""
+
+
+@dataclass
+class _Watch:
+    """A page that showed no result yet when the model was asked about it."""
+
+    before: Image.Image | None  # the screen before the action
+    old_title: str
+    verbs: set[str]
+    since: float  # when the action was done
+    until: float  # after this, no result is expected any more
+    tabs: tuple[int, int, int, int] | None
 
 
 ConfirmCallback = Callable[[Command, Verdict], Awaitable[bool]]
@@ -709,6 +729,8 @@ class BrainAgent:
             return self._instant_reply("; ".join(lines), mode, False, LOCKED)
         self.executor.pin_window(window)  # an earlier request's window says nothing about these lines
         self.executor.forget_windows()
+        if mode == Mode.DRIVE:
+            self.executor.fields.start()
         self._task_seq += 1
         task_item = TaskItem(id=self._task_seq, text="; ".join(lines), mode=mode)
         self.tasks[task_item.id] = task_item
@@ -812,7 +834,8 @@ class BrainAgent:
 
     async def _raise_opened_window(self) -> None:
         """Give the app a moment to react, then bring a window it opened to the front."""
-        await asyncio.to_thread(self.executor.raise_opened_window, settle_s=0.4)
+        await asyncio.to_thread(self.capturer.wait_for_reaction, self.executor.before_action, 0.4)
+        await asyncio.to_thread(self.executor.raise_opened_window)
 
     async def _unverified(self, verbs: list[str], before, *, turn: int = 1) -> str:
         """Why `done` cannot be trusted yet, or "" if it can."""
@@ -822,9 +845,13 @@ class BrainAgent:
         if {"type", "el_type"} & set(verbs):
             return "text was typed but the result has not been seen"
         if {"click", "double", "press", "drag", "el_press", "el_right_click", "el_double", "el_select"} & set(verbs):
-            await asyncio.sleep(0.4)
-            if not self.capturer.changed(before, self.capturer.thumbnail()):
-                return "nothing visibly changed on screen"
+            until = time.monotonic() + 0.4
+            while True:
+                await asyncio.sleep(0.05)
+                if self.capturer.changed(before, self.capturer.thumbnail()):
+                    break
+                if time.monotonic() >= until:
+                    return "nothing visibly changed on screen"
         return ""
 
     def _wait_for_app(self, name: str, was_running: bool) -> None:
@@ -834,23 +861,61 @@ class BrainAgent:
         while work_window(name) is None and time.monotonic() < deadline and not stop():
             time.sleep(0.2)
         try:
-            self.capturer.wait_until_settled(min_s=0.2 if was_running else 1.5, max_s=1.0 if was_running else 6.0, should_stop=stop)
+            self.capturer.wait_until_settled(min_s=0.2 if was_running else 0.7, max_s=1.0 if was_running else 6.0, should_stop=stop)
         except Exception:
             pass
 
-    def _wait_for_page(self, old_title: str, verbs: set[str]) -> None:
-        t0 = time.monotonic()
-        limit = 2.5 if "open" in verbs else 1.0 if verbs & {"click", "double"} else 0.0
-        stop = self.executor.should_stop
-        while time.monotonic() - t0 < limit and not stop():
-            time.sleep(0.15)
+    def _wait_for_page(self, cb: RunCallbacks, old_title: str, verbs: set[str], since: float, *, peek: bool = False) -> _Watch | None:
+        """Wait until the page or window that the last action asked for is there, so that the next look shows it.
+
+        With `peek`, it does not wait for a page that shows nothing new and stands still. Then it returns what to
+        watch while the model already works on that page."""
+
+        def new_title() -> bool:
             win = work_window()
-            if win is not None and old_title and win.title != old_title:
-                break
+            return win is not None and bool(old_title) and win.title != old_title
+
+        opened = "open" in verbs
+        switched = "switch" in verbs
+        win = work_window()
+        tabs = (win.x, win.y, win.width, TAB_BAR_H) if win is not None and is_browser(win.app_name) else None
+        for _ in range(2):
+            try:
+                # The companion moves all the time, which would look like a page that is still loading
+                with self.capturer.clean():
+                    why = self.capturer.wait_for_result(
+                        self.executor.before_action,
+                        # A click may only have set a tick or the focus: long enough to see that nothing more comes
+                        give_up_s=2.5 if opened else 0.5 if switched and not verbs & {"click", "double", "press"} else 1.5 if verbs & {"click", "double"} else 0.9,
+                        max_s=4.5 if opened else 3.0,
+                        tabs=tabs,
+                        new_title=new_title,
+                        should_stop=self.executor.should_stop,
+                        since=since,
+                        peek_s=PEEK_S if peek and tabs and not opened else None,
+                    )
+                self._emit_log(cb, f"[settled] {why} after {time.monotonic() - since:.2f}s")
+            except Exception:
+                why = ""
+                time.sleep(0.45)  # private mode without a visible window, Wayland without a grabber, ...
+            if not self.executor.raise_opened_window():
+                if why == "peek at the result":  # it may still be drawing
+                    return _Watch(self.executor.before_action, old_title, verbs, since, time.monotonic() + 0.6, tabs)
+                if why == "peek":
+                    return _Watch(self.executor.before_action, old_title, verbs, since, since + (1.5 if verbs & {"click", "double"} else 0.9), tabs)
+                return None
+            since = time.monotonic()  # a window that opened behind the others is in front only now
+            opened, tabs = False, None
+        return None
+
+    def _moved_on(self, watch: _Watch) -> bool:
+        """Did the page change after all, so that the model is working on an old picture?"""
         try:
-            self.capturer.wait_until_settled(min_s=0.3, max_s=2.0, should_stop=stop)
+            if self.capturer.watch(watch.until, tabs=watch.tabs, should_stop=self.executor.should_stop):
+                return True
+            return self.executor.raise_opened_window()
         except Exception:
-            pass  # private mode without a visible window, Wayland without a grabber, ...
+            return False
 
     def _memory_reply(self, text: str, cb: RunCallbacks) -> RunResult | None:
         reply = self.workflows.handle_request(text, recent_tasks=self.memory.recent_entries())
@@ -939,6 +1004,11 @@ class BrainAgent:
         self.executor.waited_for_mouse_s = 0.0
         self.executor.pin_window(0)  # the previous request's window says nothing about this one
         self.executor.forget_windows()
+        if effective_mode == Mode.DRIVE:
+            self.executor.fields.start()
+        if effective_mode != Mode.DRY_RUN and not self.fake and (prewarm := getattr(self.provider, "prewarm", None)):
+            # Programs that use TuxDive as a library do not know that starting a CLI for every step takes seconds
+            await prewarm()
         shortcut_error = ""
 
         # ---- 1. Instant command fast path (< 5ms, zero LLM call, works offline!) ----
@@ -1021,6 +1091,7 @@ class BrainAgent:
         steer_notes: list[str] = []
         nudged = False  # asked once to try another way before giving up
         empty_turns = 0  # replies in a row that held no command
+        self_tool_aborts = 0  # turns in a row stopped because a CLI provider tried its own tool
         told_waiting = False  # the model knows that the user is waiting with the next request
         memory_lines = self.memory.context_lines()
         recent_entries = self.memory.recent_entries()
@@ -1031,6 +1102,8 @@ class BrainAgent:
         prev_tree_sig: tuple | None = None
         prev_before_thumb = None
         prev_mutated = False
+        watch: _Watch | None = None  # the page may still change, so the model's reply has to wait for that
+        last_turn_waited = False  # the model waits again: this time it gets all of it
 
         try:
             # "open X and ...": open X right away instead of spending a model turn on it
@@ -1106,7 +1179,7 @@ class BrainAgent:
                 drive_live = effective_mode == Mode.DRIVE and not self.fake
                 acts_live = effective_mode in (Mode.DRIVE, Mode.BACKGROUND) and not self.fake
                 web = False  # front window is a browser: only pixels are useful
-                if turn == 1 and use_tree_only and not self.config.private_mode and can_skip_screen(task_text):
+                if turn == 1 and not self.has_acted and use_tree_only and not self.config.private_mode and can_skip_screen(task_text):
                     screen_read = False
                     frame = Frame(jpeg=b"", width=1280, height=720)
                 elif drive_live:
@@ -1289,6 +1362,9 @@ class BrainAgent:
                 )
 
                 cmd_queue: asyncio.Queue[Command | None] = asyncio.Queue()
+                last_act_at = time.monotonic()
+                self.executor.before_action = before
+                self.executor.short_waits = drive_live and not last_turn_waited and not _ASKS_TO_WAIT.search(effective_task)
                 turn_done = False
                 turn_saw_inspect = False
                 turn_acted = False
@@ -1312,13 +1388,16 @@ class BrainAgent:
                     cur_drive: bool = drive_live,
                     cur_last: bool = last_look,
                     cur_terminal: bool = drive_live and screen_read and is_terminal(active_app),
+                    watching: asyncio.Task[bool] | None = None,
                 ) -> None:
-                    nonlocal nudged, failed, done_summary, turn_done, turn_saw_inspect, turn_acted, turn_needs_vision, turn_repeated, extra_inspect_frame
+                    nonlocal last_act_at, nudged, failed, done_summary, turn_done, turn_saw_inspect, turn_acted, turn_needs_vision, turn_repeated, extra_inspect_frame
                     unseen_terminal = False
                     while True:
                         cmd = await q.get()
                         if cmd is None:
                             return
+                        if watching is not None and await watching:
+                            continue  # written for a page that is gone
                         if self.killswitch.stopped or self.killswitch.paused:
                             continue
                         if self._steer_queue:
@@ -1384,7 +1463,15 @@ class BrainAgent:
                             # It may be running something else, so the model has to look before typing
                             history.append(f"Turn {cur_turn}: {cmd.as_written} skipped: look at the terminal first")
                             continue
+                        self.executor.nothing_done = cur_screen_read and not set(verbs) & _CHANGES
                         verbs.append(cmd.verb)
+                        if cur_drive and cmd.verb in _SHOWS_RESULT:
+                            # Clicks on a place replace it by the picture they take anyway
+                            try:
+                                if cmd.verb not in {"click", "double"}:
+                                    self.executor.before_action = await asyncio.to_thread(self.capturer.thumbnail)
+                            except Exception:
+                                self.executor.before_action = None
 
                         ok, msg, inspect_f = await self._run_single_command(
                             cmd,
@@ -1403,10 +1490,14 @@ class BrainAgent:
                             in_terminal=cur_terminal,
                         )
                         turn_acted = True
+                        if cmd.verb in MUTATING:
+                            last_act_at = time.monotonic()
                         if ok and cmd.verb not in {"wait", "note", "say", "inspect"}:
                             self.has_acted = True
                         if self._last_cmd_needs_vision:
                             turn_needs_vision = True
+                        if cmd.verb == "open" and ok and msg.startswith("switched to"):
+                            verbs[-1] = "switch"
                         if cmd.verb == "open" and ok and cur_drive:
                             in_front = is_terminal(_work_app_name())
                             unseen_terminal = in_front and msg.startswith("switched to")
@@ -1430,15 +1521,22 @@ class BrainAgent:
                             extra_inspect_frame = inspect_f
                             turn_saw_inspect = True
 
-                dispatch_task = self._dispatching = asyncio.create_task(_dispatcher())
+                watched, watching, watch = watch, None, None
+                if watched is not None and frame.jpeg:
+                    watching = asyncio.create_task(asyncio.to_thread(self._moved_on, watched))
+                dispatch_task = self._dispatching = asyncio.create_task(_dispatcher(watching=watching))
+
+                def outdated(watching: asyncio.Task[bool] | None = watching) -> bool:
+                    return watching is not None and watching.done() and not watching.cancelled() and watching.result()
 
                 self._emit_state(cb, CompanionState.THINKING, "Waiting for the model…")
+                turn_self_tool_abort = False
                 # Stream tokens from model with single transient-blip retry
                 for attempt in range(2):
                     try:
                         async for chunk in _until(
                             self.provider.stream(messages, images=images, max_tokens=self.config.max_tokens),
-                            lambda: self.killswitch.stopped or self.killswitch.paused or bool(self._steer_queue),
+                            lambda: self.killswitch.stopped or self.killswitch.paused or bool(self._steer_queue) or outdated(),
                         ):
                             for parsed in parser.feed(chunk):
                                 if isinstance(parsed, Command):
@@ -1446,7 +1544,7 @@ class BrainAgent:
                                 elif isinstance(parsed, Rejected):
                                     turn_rejected = True
                                     history.append(f"Rejected `{parsed.raw}`: {parsed.reason}")
-                        if not self._steer_queue:
+                        if not self._steer_queue and not outdated():
                             for parsed in parser.flush():
                                 if isinstance(parsed, Command):
                                     await cmd_queue.put(parsed)
@@ -1460,6 +1558,9 @@ class BrainAgent:
                             self._emit_log(cb, f"Transient provider blip ({exc}); retrying in {delay:.1f}s…")
                             await asyncio.sleep(delay)
                             continue
+                        if is_self_tool_abort(exc) and not self.killswitch.stopped:
+                            turn_self_tool_abort = True
+                            break
                         await cmd_queue.put(None)
                         await dispatch_task
                         raise
@@ -1472,8 +1573,33 @@ class BrainAgent:
                 if self._steer_queue:
                     force_vision = True
                     continue
+                if watched is not None and watching is not None and await watching:
+                    self._emit_log(cb, f"[look again] the page changed {time.monotonic() - watched.since:.2f}s after the action")
+                    self.executor.before_action = watched.before
+                    await asyncio.to_thread(self._wait_for_page, cb, watched.old_title, watched.verbs, watched.since)
+                    continue
+                if turn_self_tool_abort:
+                    self_tool_aborts += 1
+                    self._emit_log(
+                        cb,
+                        f"[self-tool blocked] ({self_tool_aborts}/3) provider tried to use a tool of its own; retrying next turn",
+                    )
+                    if self_tool_aborts >= 3:
+                        failed = True
+                        done_summary = (
+                            "Stopped because the model kept trying to use its own tools instead of Skydive commands."
+                        )
+                        break
+                    history.append(
+                        "Your last reply was stopped because you tried to use a built-in CLI tool of your own. "
+                        "NEVER call external/built-in tools. Reply ONLY with plain-text Skydive command lines "
+                        '(e.g. click, type, press, run, open, done).'
+                    )
+                    force_vision = True
+                    continue
+                self_tool_aborts = 0
                 if turn_done:
-                    if drive_live and set(turn_verbs) & MUTATING:
+                    if drive_live and set(turn_verbs) & _CHANGES:
                         await self._raise_opened_window()
                     pending_error = ""
                     break
@@ -1503,14 +1629,14 @@ class BrainAgent:
                     force_vision = True
                     continue
                 empty_turns = 0
+                last_turn_waited = "wait" in turn_verbs
                 # Give Ubuntu app a moment to repaint before capturing next turn's frame
                 if effective_mode == Mode.DRY_RUN or self.fake:
                     continue
-                mutated = bool(set(turn_verbs) & MUTATING)
-                if mutated and drive_live:
-                    await self._raise_opened_window()
-                if set(turn_verbs) & {
+                mutated = bool(set(turn_verbs) & _CHANGES)
+                page_wait = bool(set(turn_verbs) & {
                     "open",
+                    "switch",
                     "click",
                     "double",
                     "press",
@@ -1518,9 +1644,14 @@ class BrainAgent:
                     "el_double",
                     "el_right_click",
                     "el_select",
-                } and (web or "open" in turn_verbs):
-                    # Page loads: new title first (if any), then wait for the picture to stop changing
-                    await asyncio.to_thread(self._wait_for_page, front_title, set(turn_verbs))
+                }) and (web or "open" in turn_verbs or "switch" in turn_verbs)
+                if mutated and drive_live and not page_wait:
+                    await self._raise_opened_window()
+                if page_wait:
+                    peek = drive_live and web and not turn_errors
+                    watch = await asyncio.to_thread(
+                        self._wait_for_page, cb, front_title, set(turn_verbs), last_act_at, peek=peek
+                    )
                 elif not (mutated and drive_live):
                     await asyncio.sleep(0.35)
 
@@ -1596,6 +1727,7 @@ class BrainAgent:
                 steps_executed=executed_all,
             )
         finally:
+            self.executor.short_waits = False
             self.executor.release_all()
 
     async def chat(
