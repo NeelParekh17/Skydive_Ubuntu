@@ -1601,8 +1601,6 @@ class BrainAgent:
 
                 if self.killswitch.stopped or self.killswitch.paused:
                     break
-                if turn_done and drive_live and set(turn_verbs) & MUTATING and not self._steer_queue:
-                    await self._raise_opened_window()
                 if not await self.hold.ready(lambda: self.killswitch.stopped or self.killswitch.paused):
                     break
                 if self._steer_queue:
