@@ -227,10 +227,11 @@ class SkydiveDesktopApp:
         self._update_timer.timeout.connect(self._look_for_update)
 
         # Pre-warm local offline speech models in background so first voice turn & reply are snappy!
-        from ..audio.stt import preload_stt
+        from ..audio import stt as stt_module
 
         if not fake:
-            preload_stt(config.stt, config)
+            stt_module.on_device_change = self._speech_device_changed
+            stt_module.preload_stt(config.stt, config)
         if not fake and (config.speak_replies or config.hands_free):
             preload_tts(config)
 
@@ -816,8 +817,9 @@ class SkydiveDesktopApp:
             loudness=loudness,
         )
         self._note_voice(action, text, stt_ms)
+        if action in {"ignore", "quiet", "unsure"}:
+            self.speaker.resume()  # a cough or a stray word must not end an answer halfway
         if action in {"ignore", "quiet"}:
-            self.speaker.resume()
             return  # not for TuxDive: dropped, never logged
         if not self._one_shot and screen_locked():
             self.voice.disarm()
@@ -850,17 +852,28 @@ class SkydiveDesktopApp:
             self._ui_voice_timeout("")
             self._voice_command(said, stt_ms)
 
+    def _speech_device_changed(self, device: str) -> None:
+        """Any thread: speech recognition is many times slower without the graphics card, so say why."""
+        self.bridge.system_notice.emit(
+            "The graphics card is full, so understanding speech is slower for now. "
+            "TuxDive switches back by itself when another app frees some of its memory."
+            if device == "cpu"
+            else "Speech recognition is back on the graphics card and fast again."
+        )
+
     def _note_voice(self, action: str, text: str, stt_ms: float) -> None:
         """What became of each thing heard, to find out why something was missed. Never the words themselves."""
         if self.fake:
             return
+        from ..audio.stt import current_device
+
         path = data_dir() / "voice.log"
         try:
             if path.exists() and path.stat().st_size > 200_000:
                 path.write_text("")
             with path.open("a") as f:
                 f.write(
-                    f"{time.strftime('%F %T')} {action} words={len(text.split())} stt_ms={stt_ms:.0f} busy={int(self._running)} "
+                    f"{time.strftime('%F %T')} {action} words={len(text.split())} stt_ms={stt_ms:.0f} device={current_device() or '-'} busy={int(self._running)} "
                     f"voice_task={int(self._voice_task)} following={int(self.voice.following)} speaking={int(self.speaker.speaking)}\n"
                 )
         except OSError:

@@ -145,7 +145,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         on_confirm=_terminal_confirm,
     )
     print(f"Running ({mode.value}) via {cfg.provider} [decider={cfg.decider}]…")
-    res = asyncio.run(agent.run(text, mode=mode, callbacks=cb))
+
+    async def _run():
+        # Without this, `agy` would be started anew for every turn, which takes 2 to 3 s each time
+        if prewarm := getattr(agent.provider, "prewarm", None):
+            await prewarm()
+        try:
+            return await agent.run(text, mode=mode, callbacks=cb)
+        finally:
+            if close := getattr(agent.provider, "close", None):
+                close()
+
+    res = asyncio.run(_run())
     print(f"\n{'OK' if res.ok else 'FAILED'}: {res.summary}")
     if res.telemetry_path:
         print(f"Timing log: {res.telemetry_path} (inspect with `tuxdive replay`)")

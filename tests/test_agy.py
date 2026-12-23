@@ -16,22 +16,56 @@ from skydive.providers.base import ProviderError, error_message, is_usage_limit
 from skydive.types import Frame, Message
 
 STUB = """#!{python}
-import json, os, sys, time
+import json, os, sys, threading, time
 here = os.path.dirname(os.path.abspath(__file__))
-sid = "%08d-0000-4000-8000-000000000000" % os.getpid()
-saved = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli")
+args = sys.argv[1:]
+own = "--gemini-dir" in args
+home = args[args.index("--gemini-dir") + 1] if own else os.path.join(os.environ["HOME"], ".gemini")
+saved = os.path.join(home, "antigravity-cli")
+count, cancelled = 0, set()
 def log(name, text):
     with open(os.path.join(here, name), "a") as f:
         f.write(text + "\\n")
 def send(**msg):
-    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
-def update(**u):
-    send(method="session/update", params=dict(sessionId=sid, update=u))
-log("argv", " ".join(sys.argv[1:]))
+    sys.stdout.write(json.dumps(dict(jsonrpc="2.0", **msg)) + "\\n")
+    sys.stdout.flush()
+def answer(mid, sid, text, nth):
+    def update(**u):
+        send(method="session/update", params=dict(sessionId=sid, update=u))
+    if "LIMIT" in text:
+        send(id=mid, error=dict(code=-32000, message="Your AI credits balance is too low to continue."))
+    elif "FAIL" in text:
+        send(id=mid, error=dict(code=-32603, message="Internal error", data="boom"))
+    elif "TOOL" in text:
+        update(sessionUpdate="tool_call", name="run_command", status="in_progress")
+        time.sleep(1)
+        log("tool_ran", "x")
+    elif "PERMISSION" in text:
+        send(id="p1", method="session/request_permission", params={})
+        time.sleep(1)
+        log("tool_ran", "x")
+    elif "HANG" in text and nth == 1:
+        while sid not in cancelled:
+            time.sleep(0.02)
+        send(id=mid, result=dict(stopReason="cancelled"))
+    else:
+        update(sessionUpdate="agent_thought_chunk", content=dict(type="text", text="hmm"))
+        update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="pid "))
+        update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="%d in %s" % (os.getpid(), sid)))
+        send(id=mid, result=dict(stopReason="end_turn", usage=dict(inputTokens=7, outputTokens=3)))
+log("argv", " ".join(args))
+if own and os.path.exists(os.path.join(here, "old_version")):
+    sys.exit("flag provided but not defined: -gemini-dir")
+prompts = 0
 for line in sys.stdin:
     msg = json.loads(line)
     method, params = msg["method"], msg["params"]
     if method == "session/new":
+        count += 1
+        sid = "%08d-0000-4000-8000-%012d" % (os.getpid(), count)
+        if own and os.path.exists(os.path.join(here, "sign_in_is_a_file")):
+            send(id=msg["id"], error=dict(code=-32000, message="Authentication required"))
+            continue
         for d in ("conversations", "brain/" + sid):
             os.makedirs(os.path.join(saved, d), exist_ok=True)
         open(os.path.join(saved, "conversations", sid + ".db"), "w").close()
@@ -43,26 +77,13 @@ for line in sys.stdin:
         else:
             send(id=msg["id"], result={})
     elif method == "session/prompt":
+        prompts += 1
         log("asked", json.dumps(params["prompt"]))
-        text = params["prompt"][0]["text"]
-        if "LIMIT" in text:
-            send(id=msg["id"], error=dict(code=-32000, message="Your AI credits balance is too low to continue."))
-        elif "FAIL" in text:
-            send(id=msg["id"], error=dict(code=-32603, message="Internal error", data="boom"))
-        elif "TOOL" in text:
-            update(sessionUpdate="tool_call", name="run_command", status="in_progress")
-            time.sleep(1)
-            log("tool_ran", "x")
-        elif "PERMISSION" in text:
-            send(id="p1", method="session/request_permission", params={})
-            time.sleep(1)
-            log("tool_ran", "x")
-        else:
-            update(sessionUpdate="agent_thought_chunk", content=dict(type="text", text="hmm"))
-            update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="pid "))
-            update(sessionUpdate="agent_message_chunk", content=dict(type="text", text=str(os.getpid())))
-            send(id=msg["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=7, outputTokens=3)))
-        time.sleep(30)  # a slow exit must not delay the caller
+        work = (msg["id"], params["sessionId"], params["prompt"][0]["text"], prompts)
+        threading.Thread(target=answer, args=work, daemon=True).start()
+    elif method == "session/cancel":
+        cancelled.add(params["sessionId"])
+        log("cancelled", params["sessionId"])
     else:
         send(id=msg["id"], result={})
 """
@@ -76,6 +97,7 @@ def stub_agy(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(AgyProvider, "_own_home", True)
     return tmp_path
 
 
@@ -83,40 +105,94 @@ async def _ask(p: AgyProvider, text: str = "hi") -> str:
     return "".join([d async for d in p.stream([Message("user", text)])])
 
 
-def test_prewarmed_process_is_used_once_then_replaced(stub_agy):
-    async def go():
+def _warm(go):
+    """Run `go(provider)` with a prewarmed provider, and stop it afterwards."""
+
+    async def main():
         p = AgyProvider()
         await p.prewarm()
-        warm = await p._spare
-        first = await asyncio.wait_for(_ask(p), 5)
-        second = await asyncio.wait_for(_ask(p), 5)
-        assert first == f"pid {warm.proc.pid}" and second != first
-        last = await p._spare
-        p.close()
-        await asyncio.wait_for(last.proc.wait(), 5)
+        try:
+            return await asyncio.wait_for(go(p), 15)
+        finally:
+            p.close()
+            await asyncio.sleep(0.1)
 
-    asyncio.run(go())
+    return asyncio.run(main())
 
 
-def test_dead_spare_falls_back_to_fresh_process(stub_agy):
+def test_one_process_serves_all_requests_each_in_its_own_conversation(stub_agy):
+    async def go(p):
+        return [(await _ask(p)).split(" in ") for _ in range(3)]
+
+    answers = _warm(go)
+    assert len({pid for pid, _ in answers}) == 1 and len({sid for _, sid in answers}) == 3
+    assert len((stub_agy / "argv").read_text().splitlines()) == 1
+
+
+def test_dead_process_falls_back_to_a_fresh_one(stub_agy):
+    async def go(p):
+        agy = await p._agy
+        agy.kill()
+        await agy.proc.wait()
+        assert (await _ask(p)).startswith("pid ")
+
+    _warm(go)
+
+
+def test_an_abandoned_request_is_cancelled_and_the_process_stays(stub_agy):
+    async def go(p):
+        stream = p.stream([Message("user", "HANG")])
+        waiting = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.5)
+        waiting.cancel()
+        await asyncio.wait({waiting})
+        await stream.aclose()
+        return await _ask(p)
+
+    assert _warm(go).startswith("pid ")
+    assert (stub_agy / "cancelled").exists() and len((stub_agy / "argv").read_text().splitlines()) == 1
+
+
+def test_a_request_that_hangs_is_sent_again(stub_agy, monkeypatch):
+    monkeypatch.setattr("skydive.providers.agy.HEDGE_S", 0.3)
+
+    async def go(p):
+        reply = await _ask(p, "HANG")
+        await asyncio.sleep(0.2)
+        return reply
+
+    assert _warm(go).count("pid ") == 1
+    assert len((stub_agy / "asked").read_text().splitlines()) == 2
+    assert len((stub_agy / "cancelled").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("why", ["old_version", "sign_in_is_a_file"])
+def test_the_users_own_folder_is_used_if_ours_does_not_work(stub_agy, why):
+    (stub_agy / why).touch()
+    assert asyncio.run(_ask(AgyProvider())).startswith("pid ")
+    asyncio.run(_ask(AgyProvider()))
+    assert ["--gemini-dir" in x for x in (stub_agy / "argv").read_text().splitlines()] == [True, False, False]
+
+
+def test_prewarming_again_on_a_new_event_loop_starts_a_new_process(stub_agy):
+    p = AgyProvider()
+
     async def go():
-        p = AgyProvider()
         await p.prewarm()
-        spare = await p._spare
-        spare.kill()
-        await spare.proc.wait()
-        assert (await asyncio.wait_for(_ask(p), 5)).startswith("pid ")
-        p.close()
-        await asyncio.sleep(0.1)
+        first = await _ask(p)
+        agy = p._agy
+        await p.prewarm()
+        assert p._agy is agy  # still the same one
+        return first + await _ask(p)
 
-    asyncio.run(go())
+    assert asyncio.run(go()) and asyncio.run(go())
 
 
 def test_errors_surface_without_prewarming(stub_agy):
     p = AgyProvider()
     with pytest.raises(ProviderError, match="boom"):
         asyncio.run(_ask(p, "FAIL"))
-    assert p._spare is None
+    assert p._agy is None
 
 
 @pytest.mark.parametrize("text, asked", [("LIMIT", 1), ("FAIL", 2)])
@@ -200,26 +276,26 @@ def test_agy_is_stopped_when_it_reaches_for_a_tool(stub_agy, text):
     assert not (stub_agy / "tool_ran").exists()
 
 
+@pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize("text", ["hi", "FAIL", "TOOL"])
-def test_saved_conversation_is_deleted_and_others_are_kept(stub_agy, text):
-    saved = stub_agy / "home/.gemini/antigravity-cli"
+def test_saved_conversation_is_deleted_and_others_are_kept(stub_agy, text, own):
+    if own:
+        saved = stub_agy / "cache/skydive/agy_home/antigravity-cli"
+    else:
+        saved = stub_agy / "home/.gemini/antigravity-cli"
+        (stub_agy / "sign_in_is_a_file").touch()
     (saved / "conversations").mkdir(parents=True)
     (saved / "conversations/the-users-own.db").touch()
 
-    async def go():
-        p = AgyProvider()
-        await p.prewarm()
-        await p._spare
+    async def go(p):
         try:
             await _ask(p, text)
         except ProviderError:
             pass
-        last = await p._spare
-        p.close()
-        await last.proc.wait()
-        await asyncio.sleep(0.05)
+        await p._agy
+        await asyncio.sleep(0.2)
 
-    asyncio.run(go())
+    _warm(go)
     assert [f.name for f in (saved / "conversations").iterdir()] == ["the-users-own.db"]
     assert not list((saved / "brain").iterdir())
 

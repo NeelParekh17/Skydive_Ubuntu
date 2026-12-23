@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -298,6 +299,9 @@ def preload_tts(config: Config | None = None) -> None:
         return
 
     def _warm() -> None:
+        from .stt import wait_until_warm
+
+        wait_until_warm()
         try:
             synthesize_kokoro_pcm("Ready.", voice=cfg.tts_voice, speed=cfg.tts_speed, download=False)
         except Exception:
@@ -307,6 +311,30 @@ def preload_tts(config: Config | None = None) -> None:
 
 
 RESUME_BACK_S = 0.6  # a line that goes on repeats its last word or two
+FIRST_PIECE_CHARS = 100  # short, so that a long text starts at once
+PIECE_CHARS = 220
+SYNTH_TIMEOUT_S = 25.0
+
+
+def split_for_speech(text: str) -> list[str]:
+    """Pieces that are spoken one after the other, so that a long text needs no long wait before its first word."""
+    rest, pieces = " ".join(text.split()), []
+    while rest:
+        limit = PIECE_CHARS if pieces else FIRST_PIECE_CHARS
+        if len(rest) <= limit:
+            pieces.append(rest)
+            break
+        head = rest[: limit + 1]
+        # A sentence end, but not the dot of a short form such as "Prof."; else a comma, else any space
+        for pattern in (r"(?:\w{5}|\d|[)\]])[.!?।]\s", r"[,;:]\s", r"\s"):
+            if ends := [m.end() for m in re.finditer(pattern, head) if m.end() > limit // 4]:
+                cut = ends[-1]
+                break
+        else:
+            cut = limit
+        pieces.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    return pieces
 
 
 class LocalSpeaker:
@@ -328,7 +356,7 @@ class LocalSpeaker:
         self.speed = float(speed or 1.0)
         self.model_dir = model_dir
         self.on_error = on_error
-        self.text = ""  # what is being said, or was said last
+        self.text = ""  # what is being said, or was said last (of a long text: the current piece and the one before)
         self.sink = ""  # output whose sound the echo cancellation removes from the microphone
         self._last_error = ""
         self._proc: subprocess.Popen[bytes] | None = None
@@ -337,7 +365,8 @@ class LocalSpeaker:
         self._gen = 0
         self._give_up_at = 0.0
         self._playing: tuple[bytes, int, float] | None = None  # sound, its rate, when it began
-        self._cut: tuple[bytes, int] | None = None  # the rest of a line that `interrupt` cut off
+        self._rest: list[str] = []  # pieces of the text that have not begun yet
+        self._cut: tuple[bytes, int, list[str]] | None = None  # what `interrupt` cut off: sound, its rate, later pieces
         self._lock = threading.Lock()
 
     def configure(
@@ -386,7 +415,7 @@ class LocalSpeaker:
         if not force and (not self.enabled or self.backend == "off"):
             return
         self.stop()
-        clean = " ".join(text.split())[:400]
+        clean = " ".join(text.split())
         self.text = clean
         if self.backend == "local":
             self._speak_system(clean)
@@ -402,36 +431,90 @@ class LocalSpeaker:
         self._last_error = reason
 
     def _speak_kokoro(self, clean: str) -> None:
-        voice = self.voice
-        speed = self.speed
-        model_dir = self.model_dir
+        pieces = split_for_speech(clean)
+        self.text = pieces[0]
         with self._lock:
             self._gen += 1
             gen = self._gen
             self._synthesizing = True
-            self._give_up_at = time.monotonic() + 25.0
+            self._rest = pieces
+            self._give_up_at = time.monotonic() + SYNTH_TIMEOUT_S
+        threading.Thread(target=self._say, args=(gen, pieces), name="skydive-kokoro-tts", daemon=True).start()
 
-        def _worker() -> None:
+    def _current(self, gen: int) -> bool:
+        with self._lock:
+            return self._gen == gen
+
+    def _prepare(self, gen: int, pieces: list[str], ready: queue.Queue[tuple[bytes, int] | Exception]) -> None:
+        """Make the sound of the next pieces while the current one is heard."""
+        voice, speed, model_dir = self.voice, self.speed, self.model_dir
+        for piece in pieces:
+            if not self._current(gen):
+                return
+            sound: tuple[bytes, int] | Exception
             try:
-                pcm, rate = synthesize_kokoro_pcm(clean, voice=voice, speed=speed, directory=model_dir)
+                sound = synthesize_kokoro_pcm(piece, voice=voice, speed=speed, directory=model_dir)
             except Exception as exc:
-                with self._lock:
-                    if self._gen != gen:
-                        return
+                sound = exc
+            while self._current(gen):
+                try:
+                    ready.put(sound, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+            if isinstance(sound, Exception):
+                return
+
+    def _say(self, gen: int, pieces: list[str], begun: tuple[bytes, int] | None = None) -> None:
+        """Say `pieces` one after the other, after `begun`: the rest of a piece that was interrupted."""
+        ready: queue.Queue[tuple[bytes, int] | Exception] = queue.Queue(maxsize=1)
+        if pieces:
+            threading.Thread(target=self._prepare, args=(gen, pieces, ready), name="skydive-tts-prepare", daemon=True).start()
+        if begun is not None:
+            self._play(*begun, gen)
+            self._wait_until_said(gen)
+        before = self.text if begun is not None else ""
+        for n, piece in enumerate(pieces):
+            while True:
+                if not self._current(gen):
+                    return
+                try:
+                    sound = ready.get(timeout=0.2)
+                    break
+                except queue.Empty:
+                    continue
+            with self._lock:
+                if self._gen != gen:
+                    return
+                if isinstance(sound, Exception):
                     self._synthesizing = False
-                self._report(str(exc)[:200] or type(exc).__name__)
+                    self._rest = []
+                else:
+                    self._rest = pieces[n + 1 :]
+                    self.text = f"{before} {piece}".strip()  # its echo may still be in the room
+            if isinstance(sound, Exception):
+                self._report(str(sound)[:200] or type(sound).__name__)
                 return
             self._last_error = ""
-            self._play(pcm, rate, gen)
+            before = piece
+            self._play(*sound, gen)
+            self._wait_until_said(gen)
 
-        threading.Thread(target=_worker, name="skydive-kokoro-tts", daemon=True).start()
+    def _wait_until_said(self, gen: int) -> None:
+        with self._lock:
+            proc = self._proc if self._gen == gen else None
+        if proc is not None:
+            proc.wait()  # `stop` kills it
+        with self._lock:
+            if self._gen == gen and self._rest:
+                self._give_up_at = time.monotonic() + SYNTH_TIMEOUT_S
 
     def _play(self, pcm: bytes, rate: int, gen: int) -> None:
         cmd = _find_audio_player(rate, self.sink)
         if not cmd or not pcm:
             with self._lock:
                 if self._gen == gen:
-                    self._synthesizing = False
+                    self._synthesizing = bool(self._rest)
             return
 
         duration_s = len(pcm) / max(1, rate * 2)
@@ -446,13 +529,13 @@ class LocalSpeaker:
                     stderr=subprocess.DEVNULL,
                 )
             except Exception:
-                self._synthesizing = False
+                self._synthesizing = bool(self._rest)
                 return
             self._proc = proc
             self._playing = (pcm, rate, time.monotonic())
             self._cut = None
             self._used_spd_say = False
-            self._synthesizing = False
+            self._synthesizing = bool(self._rest)
             self._give_up_at = time.monotonic() + 5.0 + duration_s
 
         try:
@@ -491,31 +574,36 @@ class LocalSpeaker:
         """Someone seems to talk: be quiet, but remember the rest for `resume`."""
         with self._lock:
             playing = self._playing if self._proc is not None and self._proc.poll() is None else None
+            rest = list(self._rest)
         self.stop()
-        if playing is None:
-            return
-        pcm, rate, began = playing
-        said = int(max(0.0, time.monotonic() - began - RESUME_BACK_S) * rate) * 2
-        if said < len(pcm):
+        pcm, rate = b"", 0
+        if playing is not None:
+            pcm, rate, began = playing
+            pcm = pcm[int(max(0.0, time.monotonic() - began - RESUME_BACK_S) * rate) * 2 :]
+        if pcm or rest:
             with self._lock:
-                self._cut = (pcm[said:], rate)
+                self._cut = (pcm, rate, rest)
 
     def resume(self) -> None:
-        """It was only a noise: say the rest of the line, unless something else was said or stopped meanwhile."""
+        """It was only a noise: say the rest of the text, unless something else was said or stopped meanwhile."""
         with self._lock:
             cut, self._cut = self._cut, None
             if cut is None:
                 return
+            pcm, rate, rest = cut
             self._gen += 1
             gen = self._gen
             self._synthesizing = True
-            self._give_up_at = time.monotonic() + 5.0
-        threading.Thread(target=self._play, args=(*cut, gen), name="skydive-tts-resume", daemon=True).start()
+            self._rest = rest
+            self._give_up_at = time.monotonic() + SYNTH_TIMEOUT_S
+        begun = (pcm, rate) if pcm else None
+        threading.Thread(target=self._say, args=(gen, rest, begun), name="skydive-tts-resume", daemon=True).start()
 
     def stop(self) -> None:
         with self._lock:
             self._gen += 1
             self._playing = self._cut = None
+            self._rest = []
             self._synthesizing = False
             proc = self._proc
             self._proc = None

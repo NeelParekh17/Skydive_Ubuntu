@@ -1,4 +1,6 @@
-"""Turns the result of a task into the one short sentence TuxDive says out loud ("" = stay quiet)."""
+"""Turns the result of a task into what TuxDive says out loud ("" = stay quiet).
+
+A finished action gets one short sentence; the answer to a spoken question is read in full."""
 
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ from ..secrets import redact
 QUICK_TASK_S = 5.0  # you saw it happen
 MAX_CHARS = 90  # about one sentence
 MAX_REASON_CHARS = 60
+MAX_ANSWER_CHARS = 3000  # about three minutes; "stop" ends it sooner
 
 _PRIVATE = re.compile(r"\b(?:pass(?:word|code|phrase)s?|pin|otp|one[- ]time|2fa|cvv|tokens?|secrets?|api keys?|verification code)\b", re.I)
 _URL = re.compile(r"\b(?:https?://)(?:www\.)?([^\s/?#:]+)\S*", re.I)
@@ -54,6 +57,16 @@ def _clip(text: str, limit: int = MAX_CHARS) -> str:
     return cut.rstrip(" ,;:") + "."
 
 
+def _whole(text: str) -> str:
+    """All of an answer; one that would take minutes ends at a full sentence and says so."""
+    if len(text) <= MAX_ANSWER_CHARS:
+        return text
+    cut = text[:MAX_ANSWER_CHARS]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    cut = cut[: end + 1] if end > MAX_ANSWER_CHARS // 2 else cut.rsplit(" ", 1)[0].rstrip(" ,;:") + "."
+    return f"{cut} The rest is on the screen."
+
+
 def asks_user(text: str) -> bool:
     """True if this ends in a question to the user, and not in a list whose last item is one (a quoted message)."""
     last = text.strip().rsplit("\n", 1)[-1].strip()
@@ -92,11 +105,11 @@ def spoken_result(
         return ""
     if _PRIVATE.search(f"{said} {full}"):
         return "Done. See the screen."
+    if answer.strip() and (whole := speakable(answer)):
+        return _whole(whole)  # `said` is at most an introduction to it
     sentences = _sentences(speakable(full))
     if asks_user(full) and sentences:
         return _clip(sentences[-1])
     if said.strip():
         return _clip((_sentences(speakable(said)) or [""])[0])
-    if not answer.strip() or not sentences:
-        return "Done."  # a finished action: the summary is on screen
-    return _clip(sentences[0])
+    return "Done."  # a finished action: the summary is on screen

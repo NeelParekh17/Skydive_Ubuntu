@@ -4,8 +4,26 @@ All notable changes to **TuxDive** (called Skydive Ubuntu up to 0.2.3) are docum
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-22
+
+**Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.4_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.4_amd64.deb`. It downloads Python packages, so this takes a few minutes. If you have 0.2.2 or 0.2.3, click "Update now" in the app instead. This is the first version with the new name.
+
+### Fixed
+- **Speech recognition no longer stays slow after the graphics card was full.** If another program held its memory when TuxDive started, Whisper ran on the processor until the next restart (about 7 s for each sentence instead of 0.4 s). TuxDive now says so, moves back by itself within seconds of the memory becoming free, and lets speech recognition have the graphics card before its own voice. `voice.log` notes the device.
+- **Spoken answers are read to the end.** Only about the first 90 characters of an answer were said, so a summary of your mails stopped after its first line. Now the whole answer to a spoken question is read (up to about three minutes; the rest is on the screen). Say "stop" to end it. A cough or a stray word no longer ends it halfway.
+- **Typed text could be lost or land in the wrong field without anyone noticing.** This happened when another window took the keyboard for a moment, or when the browser's list of suggestions covered the next field and got the click. TuxDive now reads the field back after typing and types a lost end again. Where a field cannot be read, as in a Chrome started without `--force-renderer-accessibility`, it reports the problem to the model, which looks again. The text of password fields is never read.
+
 ### Changed
 - **Skydive Ubuntu is now called TuxDive.** There is a new `tuxdive` command and a new wake phrase, "Hey TuxDive". `skydive` and "Hey Skydive" still work. The package (`skydive-ubuntu`), the settings folder, saved keys, `SKYDIVE_*` variables and the `skydive_*` MCP tools keep their names, so updates work as before and nothing is lost. With a source checkout, run `./scripts/install.sh` once to get the `tuxdive` command.
+- **Everything around the model is faster.** Programs that use TuxDive as a library now keep `agy` running too, which saves about 3 seconds in every step. TuxDive's own pointer no longer looks like a page that is still loading, and hiding it for a picture, typing, and switching to an open window take less time.
+- **Less waiting between steps**: after a click in a browser, TuxDive goes on as soon as the new page is there and stands still, instead of always waiting about two seconds. While the tab still shows that it is loading, it now waits up to three seconds.
+- **`wait` ends early** when something new has appeared and stands still, or when a download has finished. It lasts the full time if you asked for a wait, or if the model waits twice in a row.
+- The model is asked to plan all steps that one screenshot allows, and to start slow work and wait for it in the same turn.
+- `tuxdive run` keeps the Antigravity CLI ready between turns, as the desktop app does. Before, it started anew for every turn (2 to 3 s each time).
+- A task about something that is already open looks at the screen from the first turn.
+- **The Antigravity CLI answers faster**: one running `agy` now serves all requests, each in its own new conversation, and it runs with a settings folder of its own (`~/.cache/skydive/agy_home`). Your Antigravity plugins, skills and MCP servers are no longer loaded into every request. If that folder does not work, for example because of an older `agy`, TuxDive uses your normal one.
+- **The model starts while the page is still being checked**: TuxDive sends the screenshot as soon as the page stands still and keeps watching it. If the page changes after all, the reply is thrown away and TuxDive looks again. No step runs before that check is over.
+- If `agy` has not begun to answer after 4.5 seconds, the request is sent a second time and the first answer is used. Such a request can count twice towards your usage limit.
 
 ## [0.2.3] - 2026-12-20
 

@@ -112,6 +112,7 @@ def test_known_site_tasks_start_without_reading_screen():
     assert not can_skip_screen("star this repo on GitHub")
     assert can_skip_screen("create a new folder on my desktop")
     assert not can_skip_screen("delete the selected file")
+    assert not can_skip_screen("Read the invoice that is open in the browser and save the total to a file")
 
 
 def test_click_label_and_scroll_notches_survive_grid_scaling():

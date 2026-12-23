@@ -285,11 +285,11 @@ class PortalInput:
     def _key(self, canonical_key: str, down: bool) -> bool:
         if not (sym := keysym_of_key(canonical_key)):
             return False
-        self._wake_keyboard()
+        self.wake_keyboard()
         self._session.request("key", keysym=sym, down=down)
         return True
 
-    def _wake_keyboard(self) -> None:
+    def wake_keyboard(self) -> None:
         """Without a real keyboard (remote or virtual machines) apps miss the first key while they notice ours."""
         self._session._ensure_started()
         if self._keys_gen == self._session.session_gen:
@@ -301,7 +301,7 @@ class PortalInput:
         time.sleep(0.15)
 
     def type_text(self, text: str, *, delay_ms: int = 6) -> None:
-        self._wake_keyboard()
+        self.wake_keyboard()
         self._session.request("text", keysyms=[keysym_of_char(c) for c in text], delay_ms=delay_ms)
 
     def close(self) -> None:

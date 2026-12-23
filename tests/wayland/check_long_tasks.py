@@ -2,22 +2,27 @@
 
     SKYDIVE_EXT=src/skydive/ubuntu/gnome_extension/skydive@skydive-ubuntu \\
         tests/wayland/run.sh .venv/bin/python tests/wayland/check_long_tasks.py agy:gemini-helium [task ...]
+
+    --real-home=$HOME   use the sign-in of the CLI providers from there
+    --json=FILE         add one line per task: result, seconds, turns and every step
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import http.server
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from check import APPROVE, wait_for
 
@@ -31,6 +36,9 @@ from skydive.ubuntu.portal import shared_session
 HOME = Path(os.environ["HOME"])
 DOCS = HOME / "Documents"
 ORDERS: list[dict[str, str]] = []
+BOOKINGS: list[dict[str, str]] = []
+CODES: list[str] = []
+CDP_PORT = 9392
 
 SHOP = """<!doctype html><title>Tiny Shop</title><meta charset=utf-8><style>body{font:18px sans-serif;margin:30px}
 button,input,select{font-size:18px;padding:8px;margin:6px}.p{border:1px solid #999;padding:10px;margin:8px;width:420px}</style>
@@ -43,6 +51,24 @@ function checkout(){document.title='Checkout - Tiny Shop';app.innerHTML='<h2>Che
 list()</script>"""
 INVOICE = """<!doctype html><title>Invoice</title><meta charset=utf-8><body style="font:22px sans-serif;margin:40px"><h1>Invoice INV-7731</h1>
 <p>Cable: 18.50</p><p>Adapter: 42.25</p><p>Stand: 109.40</p>"""
+
+# Every page answers late and all have the same title, so only the picture tells that the next one has arrived
+SLOW_S = 0.9
+WIZARD = ("<!doctype html><title>Hill Hotel</title><meta charset=utf-8><style>body{font:20px sans-serif;margin:40px}"
+          "input,select,button{font-size:20px;padding:8px;margin:8px}</style><h1>Hill Hotel</h1>")
+STEPS = {
+    "/hotel": "<p>Welcome.</p><form action=/hotel/room><button>Book a room</button></form>",
+    "/hotel/room": "<h2>Step 1 of 3: room</h2><form action=/hotel/guest><p><label><input type=radio name=room value=single>Single room</label>"
+    "<p><label><input type=radio name=room value=double>Double room</label><p><label>Nights <input name=nights size=4></label><p><button>Next</button></form>",
+    "/hotel/guest": "<h2>Step 2 of 3: guest</h2><form action=/hotel/check>{keep}<p><label>Full name <input name=name></label>"
+    "<p><label>Email <input name=email></label><p><button>Next</button></form>",
+    "/hotel/check": "<h2>Step 3 of 3: check</h2><p>{shown}</p><form action=/hotel/booked>{keep}<button>Confirm booking</button></form>",
+}  # fmt: skip
+# "Working" stands still for three seconds: a wait that ends at the first quiet moment ends too early
+REPORT = """<!doctype html><title>Reports</title><meta charset=utf-8><style>body{font:20px sans-serif;margin:40px}button,input{font-size:20px;padding:8px}</style>
+<h1>Reports</h1><button id=g>Generate report</button><p id=o></p><p><label>Report code <input id=c></label> <button id=s>Archive report</button><p id=r></p><script>
+let code='';g.onclick=()=>{o.textContent='Working, please wait';code='';setTimeout(()=>{code='RX-'+Math.floor(1000+Math.random()*9000);o.textContent='Report ready. Its code is '+code},3000)};
+s.onclick=()=>{const ok=code&&c.value.trim()===code;r.textContent=ok?'Report archived':'Wrong code';fetch('/code?ok='+(ok?1:0))}</script>"""
 
 FORM = """
 import gi, json, sys
@@ -82,6 +108,21 @@ class Site(http.server.BaseHTTPRequestHandler):
         self.wfile.write(text.encode())
 
     def do_GET(self) -> None:
+        url = urlsplit(self.path)
+        if url.path == "/reports":
+            return self._page(REPORT)
+        if url.path == "/code":
+            CODES.append(url.query)
+            return self._page("")
+        if url.path.startswith("/hotel"):
+            got = {k: v[0] for k, v in parse_qs(url.query).items()}
+            time.sleep(SLOW_S)
+            if url.path == "/hotel/booked":
+                BOOKINGS.append(got)
+                return self._page(WIZARD + "<h2>Your room is booked</h2>")
+            keep = "".join(f'<input type=hidden name={k} value="{html.escape(v)}">' for k, v in got.items())
+            shown = ", ".join(html.escape(v) for v in got.values())
+            return self._page(WIZARD + STEPS[url.path].replace("{keep}", keep).replace("{shown}", shown))
         self._page(INVOICE if "invoice" in self.path else SHOP)
 
     def do_POST(self) -> None:
@@ -96,7 +137,7 @@ def text_of(path: Path) -> str:
 
 def open_browser(url: str) -> subprocess.Popen:
     proc = subprocess.Popen(
-        [find_browser(), "--remote-debugging-port=9392", f"--user-data-dir={HOME}/chrome", "--no-first-run", "--disable-gpu",
+        [find_browser(), f"--remote-debugging-port={CDP_PORT}", f"--user-data-dir={HOME}/chrome", "--no-first-run", "--disable-gpu",
          "--no-default-browser-check", "--password-store=basic", "--disable-sync", "--window-size=1100,640", url],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
@@ -208,11 +249,52 @@ def t_form():
     return task, proc, judge
 
 
-TASKS = {"form": t_form, "report": t_report, "editor": t_editor, "shop": t_shop, "invoice": t_invoice, "files": t_files}
+def t_hotel():
+    BOOKINGS.clear()
+    proc = open_browser(f"http://127.0.0.1:{PORT}/hotel")
+    task = "On the hotel page in the browser, book a double room for 3 nights for Ravi Menon, email ravi@example.org, and confirm the booking."
+
+    def judge():
+        return BOOKINGS == [{"room": "double", "nights": "3", "name": "Ravi Menon", "email": "ravi@example.org"}], BOOKINGS
+
+    return task, proc, judge
+
+
+def t_slow():
+    CODES.clear()
+    proc = open_browser(f"http://127.0.0.1:{PORT}/reports")
+    task = "On the Reports page in the browser, generate a report. When it is ready, type its code into the Report code field and archive the report."
+
+    def judge():
+        return CODES == ["ok=1"], CODES
+
+    return task, proc, judge
+
+
+TASKS = {"hotel": t_hotel, "slow": t_slow, "form": t_form, "report": t_report, "editor": t_editor, "shop": t_shop, "invoice": t_invoice, "files": t_files}
 
 
 async def main() -> int:
-    global PORT
+    global PORT, CDP_PORT
+    if real := next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--real-home=")), ""):
+        # The sign-in of the CLI providers; run.sh deletes this link afterwards, not what it points to
+        for sub in (".gemini", ".codex"):
+            if (Path(real) / sub).is_dir() and not (HOME / sub).exists():
+                (HOME / sub).symlink_to(Path(real) / sub)
+        # `agy` keeps its sign-in in the desktop's keyring, so it alone runs with the real home and session bus
+        tools = HOME / "real-bin"
+        tools.mkdir()
+        bus = f"/run/user/{os.getuid()}"
+        (tools / "agy").write_text(
+            f'#!/bin/sh\nexec env HOME="{real}" XDG_RUNTIME_DIR="{bus}" DBUS_SESSION_BUS_ADDRESS="unix:path={bus}/bus" '
+            f'"{real}/.local/bin/agy" "$@"\n'
+        )
+        (tools / "agy").chmod(0o755)
+        os.environ["PATH"] = f"{tools}:{real}/.local/bin:{os.environ['PATH']}"
+    out = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--json=")), "")
+    with socket.socket() as s:  # several of these sessions may run side by side
+        s.bind(("127.0.0.1", 0))
+        CDP_PORT = s.getsockname()[1]
     spec, only = sys.argv[1], [a for a in sys.argv[2:] if a in TASKS]
     bridge = "--bridge" in sys.argv
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Site))
@@ -229,20 +311,30 @@ async def main() -> int:
                  browser_bridge=bridge)  # fmt: skip
     failed = 0
     for name in only or TASKS:
-        agent = BrainAgent(cfg, cdp=CdpBridge(port=9392))
+        agent = BrainAgent(cfg, cdp=CdpBridge(port=CDP_PORT))
         task, proc, judge = TASKS[name]()
         print(f"\n### {name}: {task}", flush=True)
+        if prewarm := getattr(agent.provider, "prewarm", None):  # as the desktop app does when it starts
+            await prewarm()
+            await asyncio.sleep(5)
         t0 = time.monotonic()
         cb = RunCallbacks(
             on_step=lambda s, t0=t0: print(f"    [{time.monotonic() - t0:5.0f}s] {s.status:9} {s.command[:110]} | {s.detail[:110]!r}", flush=True),
             on_log=lambda m: print(f"    ({m[:200]})", flush=True),
         )
         res = await agent.run(task, mode=Mode.DRIVE, callbacks=cb)
+        took = time.monotonic() - t0
         await asyncio.sleep(0.5)
         ok, detail = judge()
+        if out:
+            log = Path(res.telemetry_path)
+            steps = [json.loads(x) for x in log.read_text().splitlines()] if log.is_file() else []
+            row = {"task": name, "ok": bool(ok), "said_ok": res.ok, "seconds": round(took, 2), "turns": res.turns, "steps": steps}
+            with open(out, "a") as f:
+                f.write(json.dumps(row) + "\n")
         failed += not ok
         print(
-            f"=== {name} [{spec}{' +bridge' if bridge else ''}] {'PASS' if ok else 'FAIL'}: {res.turns} turns, {time.monotonic() - t0:.0f} s, "
+            f"=== {name} [{spec}{' +bridge' if bridge else ''}] {'PASS' if ok else 'FAIL'}: {res.turns} turns, {took:.0f} s, "
             f"model says ok={res.ok} {res.summary[:200]!r} | really: {detail}", flush=True,
         )  # fmt: skip
         shared_session().grab()[0].save(f"{os.environ.get('SHOTS', str(HOME))}/{spec.split(':')[0]}-{name}.png")

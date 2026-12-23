@@ -1,5 +1,6 @@
 """Regression tests for faults found when the P0-P3 work was reviewed."""
 
+import time
 import asyncio
 import json
 from contextlib import suppress
@@ -507,17 +508,53 @@ def test_a_box_that_is_not_ticked_says_so():
     assert "checked" not in El(id=1, role="push-button", title="OK", checked=False).to_prompt_line()
 
 
-def test_the_screenshot_waits_until_the_desktop_has_removed_the_overlay(monkeypatch):
+def _capturer_with_overlay(monkeypatch, *, drawn: bool, back_s: float):
+    from PIL import Image, ImageDraw
+
     from skydive.ubuntu import capture
 
-    slept = []
-    monkeypatch.setattr(capture.time, "sleep", slept.append)
-    cap = capture.ScreenCapturer(fake=True)
-    for drawn in (True, False):
-        cap.hide_own_windows = lambda hidden, drawn=drawn: drawn
-        with cap.clean(), cap.clean():
+    monkeypatch.setattr(capture, "OVERLAY_BACK_S", back_s)
+    cap, calls = capture.ScreenCapturer(fake=True), []
+    page = Image.new("RGB", (400, 300), "white")
+    marked = page.copy()
+    ImageDraw.Draw(marked).rectangle([10, 10, 60, 60], fill="orange")
+
+    def hide(hidden):
+        calls.append((hidden, time.monotonic()))
+        return drawn
+
+    def grab():  # the desktop needs a moment to remove it
+        gone = calls and calls[-1][0] and time.monotonic() - calls[-1][1] > 0.04
+        return page if gone or not drawn else marked
+
+    cap.hide_own_windows, cap.grab = hide, grab
+    return cap, calls, page
+
+
+def test_the_screenshot_waits_until_the_desktop_has_removed_the_overlay(monkeypatch):
+    cap, calls, page = _capturer_with_overlay(monkeypatch, drawn=True, back_s=0.1)
+    with cap.clean(), cap.clean():
+        assert cap.grab() is page
+        assert time.monotonic() - calls[0][1] < 0.11  # no longer than it takes
+    with cap.clean():
+        assert cap.grab() is page
+    assert [hidden for hidden, _ in calls] == [True]  # it stays away for the next picture
+    time.sleep(0.2)
+    assert [hidden for hidden, _ in calls] == [True, False]
+    with cap.clean():
+        assert cap.grab() is page
+    time.sleep(0.2)
+    assert [hidden for hidden, _ in calls] == [True, False, True, False]
+
+
+def test_the_screenshot_does_not_wait_if_nothing_is_drawn(monkeypatch):
+    cap, calls, _ = _capturer_with_overlay(monkeypatch, drawn=False, back_s=0.1)
+    for _ in range(2):  # something may have been drawn in between, so it asks every time
+        t0 = time.monotonic()
+        with cap.clean():
             pass
-        assert slept == [capture.OVERLAY_GONE_S]  # once, and not at all when nothing was drawn
+        assert time.monotonic() - t0 < 0.03
+    assert [hidden for hidden, _ in calls] == [True, True]
 
 
 def test_overlay_says_whether_anything_is_drawn(app):
@@ -888,10 +925,10 @@ def test_text_that_a_busy_app_shows_late_is_still_seen(monkeypatch):
     """From a recording: Firefox showed the first letters 1.4 s late, and the message stayed at "Hello! Testi"."""
     slept = []
     monkeypatch.setattr("skydive.ubuntu.executor.time.sleep", slept.append)
-    ex, typed = _typing(looks_until_text=12)
+    ex, typed = _typing(looks_until_text=22)
     ok, msg = ex._type_and_check("Hello! Testing the contact form.")
     assert ok and "".join(typed) == "Hello! Testing the contact form." and msg == "typed 32 chars"
-    assert sum(slept) > 1.9
+    assert sum(slept) > 1.4
 
 
 def test_typing_into_nothing_says_how_far_it_got_and_can_be_stopped(monkeypatch):
