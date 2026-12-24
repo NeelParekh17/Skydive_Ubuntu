@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..audio.stt import speech_model
 from ..audio.tts import DEFAULT_KOKORO_VOICE, KOKORO_VOICE_PRESETS, LocalSpeaker
 from ..config import MODEL_PRESETS, Config, split_spec
 from ..secrets import SUDO_KEY, key_vendor, keyring_delete, keyring_get, keyring_set, list_available_keys
@@ -214,9 +215,31 @@ class SettingsDialog(QtWidgets.QDialog):
         self.txt_stt.setPlaceholderText("local:base")
         form.addRow("Speech Model", self.txt_stt)
 
-        self.txt_lang = QtWidgets.QLineEdit(self.config.stt_language)
-        self.txt_lang.setPlaceholderText("Auto (or en, hi, es…)")
-        form.addRow("Language", self.txt_lang)
+        self.language = QtWidgets.QComboBox()
+        self.language.setEditable(True)
+        self.language.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.language.addItem("Auto-detect each recording", "auto")
+        for code, name in (
+            ("en", "English"), ("hi", "Hindi"), ("bn", "Bengali"), ("ta", "Tamil"),
+            ("te", "Telugu"), ("mr", "Marathi"), ("gu", "Gujarati"), ("pa", "Punjabi"),
+            ("ur", "Urdu"), ("es", "Spanish"), ("fr", "French"), ("de", "German"),
+            ("it", "Italian"), ("pt", "Portuguese"), ("ar", "Arabic"), ("zh", "Chinese"),
+            ("ja", "Japanese"), ("ko", "Korean"), ("ru", "Russian"),
+        ):
+            self.language.addItem(f"{name} ({code})", code)
+        current = self.config.stt_language.strip().lower()
+        if not current:
+            current = "en" if self.config.stt.endswith(".en") else "auto"
+        index = self.language.findData(current)
+        if index < 0:
+            self.language.setEditText(current)
+        else:
+            self.language.setCurrentIndex(index)
+        self.language.setToolTip(
+            "Choose a language or type its code. Auto switches English-only local Whisper "
+            "models to the multilingual version, which may require a download."
+        )
+        form.addRow("Speech language", self.language)
 
         self.spn_follow = QtWidgets.QSpinBox()
         self.spn_follow.setRange(0, 120)
@@ -452,8 +475,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self.config.private_mode = bool(app_scope)
         self.config.private_app = app_scope
         self.config.talk_shortcut = self.txt_shortcut.text().strip() or "ctrl+space"
-        self.config.stt = self.txt_stt.text().strip() or "local:base"
-        self.config.stt_language = self.txt_lang.text().strip()
+        selected = self.language.currentText().strip()
+        index = self.language.findText(selected)
+        language = self.language.itemData(index) if index >= 0 else selected.lower() or "auto"
+        self.config.stt_language = language
+        self.config.stt = speech_model(self.txt_stt.text().strip() or "local:base", language)
         self.config.hands_free = bool(self.chk_hands_free.isChecked())
         self.config.follow_up_seconds = int(self.spn_follow.value())
         self.config.speak_replies = bool(self.chk_speak.isChecked())

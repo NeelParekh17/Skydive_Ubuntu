@@ -12,6 +12,7 @@ import re
 import subprocess
 import threading
 import time
+import unicodedata
 from typing import Any, Callable
 
 from ..instant import match_instant
@@ -113,7 +114,10 @@ def is_local_stt(spec: str) -> bool:
 
 
 def _plain(text: str) -> str:
-    return " ".join(re.sub(r"[^a-z\s]", " ", text.lower().replace("'", "").replace("’", "")).split())
+    # Retain non-Latin words and combining marks. Dropping them could turn "yes, लेकिन …"
+    # into a bare approval, or make two unrelated requests look identical.
+    clean = text.lower().replace("'", "").replace("’", "")
+    return " ".join("".join(c if unicodedata.category(c)[0] in "LMN" else " " for c in clean).split())
 
 
 def is_stop(text: str) -> bool:

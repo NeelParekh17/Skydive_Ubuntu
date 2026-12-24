@@ -145,6 +145,7 @@ On first run (when `~/.config/skydive/config.toml` does not exist yet), TuxDive 
 - **Local STT**: `faster-whisper` (`local:tiny.en`, `local:base`, `local:large-v3-turbo`) and NVIDIA `parakeet:v3` (25 languages), auto-using CUDA when available or int8 CPU otherwise.
 - **Local Neural TTS (`Kokoro-82M ONNX`)**: Runs on NVIDIA CUDA (~320 ms) and falls back automatically to multi-threaded CPU on laptops without a GPU, with warm voice presets and weighted voice blending.
 - **Hands-Free `"Hey TuxDive"`**: Local Silero VAD + 60 s follow-up window (it opens while the result of a spoken task is still being checked) + spoken `"yes"`/`"no"` confirmation + silent-when-locked protection.
+- **[Live companion](docs/live-companion.md)** lets you pause, correct a task, ask a separate question and follow progress in a floating panel. Start it with `tuxdive gui --compact`.
 - **Mid-Task Steering & Barge-In**: Address TuxDive while a task is running (`"Hey TuxDive, pick the 2026 one"`) or type in the composer to drop the stale plan and pivot immediately. Start talking while TuxDive speaks and it goes quiet and listens (it subtracts what the speakers play from the microphone; `barge_in = false` turns this off). With loud speakers it can still cut itself off now and then; a headset avoids that.
 
 ### Safety, Privacy & Oversight (Enforced in Python)

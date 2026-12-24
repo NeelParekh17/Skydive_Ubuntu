@@ -199,6 +199,8 @@ class UbuntuExecutor:
         self.on_overlay = on_overlay
         self.on_say = on_say
         self.on_move_companion = on_move_companion
+        self.clear_target: Callable[[int, int], bool] | None = None
+        self.action_changed: Callable[[], bool] = lambda: False
         self._xtest: _XTestBackend | PortalInput | None = None
         if not fake:
             self._xtest = PortalInput() if is_wayland() else _XTestBackend()
@@ -253,6 +255,29 @@ class UbuntuExecutor:
         if self._xtest and self._xtest.available:
             return self._xtest.pointer_position()
         return (640, 360)
+
+    async def _approach(self, x: int, y: int, label: str) -> bool:
+        """Move only for an actual Drive pointer action. Never click through the panel."""
+        if self.clear_target:
+            if not await asyncio.to_thread(self.clear_target, x, y):
+                return False
+            x0, y0 = self.pointer_position()
+            distance = max(abs(x - x0), abs(y - y0))
+            steps = min(7, 1 + distance // 80)
+            for i in range(1, steps):
+                if self.should_stop() or self.action_changed() or self.user_mouse.busy:
+                    return False
+                t = i / steps
+                t = t * t * (3 - 2 * t)
+                self._mark_synthetic(pointer=True)
+                self._xtest.move(round(x0 + (x - x0) * t), round(y0 + (y - y0) * t))
+                await asyncio.sleep(0.009)
+        if self.should_stop() or self.action_changed() or self.user_mouse.busy:
+            return False
+        self._mark_synthetic(pointer=True)
+        self._xtest.move(x, y)
+        self._move_companion(x, y, label)
+        return True
 
     def _emit_overlay(self, shape: OverlayShape) -> None:
         if self.on_overlay:
@@ -623,7 +648,7 @@ class UbuntuExecutor:
             return ok, msg
         # A busy app may draw the keys more than a second late, so after the quick looks there are a few slow ones
         for pause in TYPED_LOOKS_S:
-            if self.should_stop():
+            if self.should_stop() or self.action_changed():
                 return False, "stopped while typing"
             time.sleep(pause)
             if self.capturer.text_appeared(idle_a, idle_b, self.capturer.grab()):
@@ -636,6 +661,8 @@ class UbuntuExecutor:
         )
 
     def _type_text_drive(self, text: str, *, delay_ms: int = 6) -> tuple[bool, str]:
+        if self.should_stop() or self.action_changed():
+            return False, "interrupted before keyboard input"
         self._mark_synthetic()
         portal = self._xtest if isinstance(self._xtest, PortalInput) else None
         if portal and not text.isascii():
@@ -652,7 +679,7 @@ class UbuntuExecutor:
             # Short chunks keep the synthetic-input timestamp fresh (so our own typing is not
             # mistaken for the user taking over) and let Stop / Esc x2 interrupt long text.
             for i in range(0, len(text), 12):
-                if self.should_stop():
+                if self.should_stop() or self.action_changed():
                     return False, "stopped while typing"
                 if i and (problem := self._wait_for_mouse()):
                     return False, f"typing was interrupted partway: {problem}"
@@ -674,6 +701,8 @@ class UbuntuExecutor:
         return False, "no typing backend available (install xdotool)"
 
     def _press_combo_drive(self, keys: list[str]) -> tuple[bool, str]:
+        if self.should_stop() or self.action_changed():
+            return False, "interrupted before keyboard input"
         self._mark_synthetic()
         if "escape" in keys:
             self.last_synthetic_escape_ts = time.monotonic()
@@ -1147,8 +1176,11 @@ class UbuntuExecutor:
             btn = "right" if v == "el_right_click" else "left"
             cnt = 2 if v == "el_double" else 1
             self._mark_synthetic(pointer=True)
-            self._xtest.move(cx, cy)
+            if not await self._approach(cx, cy, "click " + btn):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
             for i in range(cnt):
+                if self.should_stop() or self.action_changed():
+                    return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
                 self._xtest.button_down(btn)
                 self._xtest.button_up(btn)
                 if i + 1 < cnt:
@@ -1226,6 +1258,8 @@ class UbuntuExecutor:
                     error=f"Privacy shield blocked '{v}' while protected window '{active_front.app_name}' is active",
                     duration_ms=(time.perf_counter() - t0) * 1000,
                 )
+        if v != "release" and (self.should_stop() or self.action_changed()):
+            return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
         if v != "release" and not self.focus_work_window():
             return ExecResult(False, error="the app window is gone or could not be focused")
 
@@ -1256,8 +1290,8 @@ class UbuntuExecutor:
         self._mark_synthetic(pointer=True)
         if v == "move":
             sx, sy = frame.to_screen_coords(a["x"], a["y"])
-            self._move_companion(sx, sy, "")
-            self._xtest.move(sx, sy)
+            if not await self._approach(sx, sy, ""):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
             return ExecResult(True, summary=f"moved to ({sx},{sy})", duration_ms=(time.perf_counter() - t0) * 1000)
 
         if v != "click":
@@ -1285,9 +1319,11 @@ class UbuntuExecutor:
                     pass
             btn = a.get("button", "left")
             cnt = int(a.get("count", 1))
-            self._move_companion(sx, sy, f"click {btn}")
-            self._xtest.move(sx, sy)
+            if not await self._approach(sx, sy, f"click {btn}"):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
             for _ in range(cnt):
+                if self.should_stop() or self.action_changed():
+                    return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
                 self._xtest.button_down(btn)
                 self._xtest.button_up(btn)
                 self._mark_synthetic(pointer=True)
@@ -1323,9 +1359,11 @@ class UbuntuExecutor:
                         )
                 except Exception:
                     pass
-            self._move_companion(sx, sy, "double click")
-            self._xtest.move(sx, sy)
+            if not await self._approach(sx, sy, "double click"):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
             for _ in range(2):
+                if self.should_stop() or self.action_changed():
+                    return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
                 self._xtest.button_down("left")
                 self._xtest.button_up("left")
                 self._mark_synthetic(pointer=True)
@@ -1335,12 +1373,17 @@ class UbuntuExecutor:
         if v == "drag":
             sx1, sy1 = frame.to_screen_coords(a["x1"], a["y1"])
             sx2, sy2 = frame.to_screen_coords(a["x2"], a["y2"])
-            self._move_companion(sx1, sy1, "drag")
-            self._xtest.move(sx1, sy1)
+            if self.clear_target and not await asyncio.to_thread(self.clear_target, sx2, sy2):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
+            if not await self._approach(sx1, sy1, "drag"):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
             self._xtest.button_down("left")
             self.held_buttons.add("left")
             steps = 12
             for i in range(1, steps + 1):
+                if self.should_stop() or self.action_changed():
+                    self.release_all()
+                    return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
                 ix = round(sx1 + (sx2 - sx1) * (i / steps))
                 iy = round(sy1 + (sy2 - sy1) * (i / steps))
                 self._mark_synthetic(pointer=True)
@@ -1357,9 +1400,24 @@ class UbuntuExecutor:
 
         if v == "scroll":
             sx, sy = frame.to_screen_coords(a["x"], a["y"])
-            self._move_companion(sx, sy, "scroll")
-            self._xtest.move(sx, sy)
-            self._xtest.scroll(a["dx"], a["dy"])
+            if not await self._approach(sx, sy, "scroll"):
+                return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
+            if self.clear_target:
+                for axis, limit in (("dy", 40), ("dx", 12)):
+                    amount = a[axis]
+                    if not amount:
+                        continue
+                    delta = NOTCH_UNIT if amount > 0 else -NOTCH_UNIT
+                    count = min(limit, max(1, abs(amount) // NOTCH_UNIT))
+                    for i in range(count):
+                        if self.should_stop() or self.action_changed() or self.user_mouse.busy:
+                            return ExecResult(False, error=LOOK_AGAIN, needs_vision=True)
+                        self._mark_synthetic(pointer=True)
+                        self._xtest.scroll(delta if axis == "dx" else 0, delta if axis == "dy" else 0)
+                        if i + 1 < count:
+                            await asyncio.sleep(0.012)
+            else:
+                self._xtest.scroll(a["dx"], a["dy"])
             self.last_scroll = (time.time(), int(a["dx"]), int(a["dy"]))
             return ExecResult(
                 True,
