@@ -421,6 +421,8 @@ class AgyProvider:
             try:
                 agy, was_running = await self._take()
                 async for delta in self._ask(agy, prompt):
+                    if not emitted and self._keep_warm:
+                        self._prepare(agy)  # the next request must not wait for its conversation
                     emitted = True
                     yield delta
                 self.timing.mark_done()
@@ -435,6 +437,11 @@ class AgyProvider:
             finally:
                 await self._tidy()
 
+    def _prepare(self, agy: _Agy) -> None:
+        if self._ready is None and agy.asked < MAX_ASKED:
+            self._ready = agy.loop.create_task(agy.open(*_resolve_agy_model(self.model)))
+            self._ready.add_done_callback(lambda t: t.cancelled() or t.exception())  # raised where it is used
+
     async def _tidy(self) -> None:
         """After a request: get ready for the next one, or stop `agy` if nobody asked to keep it."""
         if not self._keep_warm:
@@ -446,9 +453,7 @@ class AgyProvider:
         if self._agy is not None and self._agy.done() and not self._agy.cancelled() and self._agy.exception() is None:
             agy = self._agy.result()
             if agy.usable() and agy.asked < MAX_ASKED:
-                if self._ready is None:
-                    self._ready = agy.loop.create_task(agy.open(*_resolve_agy_model(self.model)))
-                    self._ready.add_done_callback(lambda t: t.cancelled() or t.exception())  # raised where it is used
+                self._prepare(agy)
                 return
             self._drop()
         if self._agy is None:
@@ -474,6 +479,7 @@ class AgyProvider:
 
         done: set[str] = set()
         chosen = ""
+        held: str | None = ""  # the start of the reply, until it is clear that it is not a notice from `agy` itself
         try:
             begin(await self._conversation(agy))
             self.timing.mark_headers()
@@ -495,6 +501,11 @@ class AgyProvider:
                         continue  # the other one may still answer
                     raise data
                 if kind == "result":
+                    if held and held.strip():
+                        # `agy` reports a used-up limit as if the model had said it
+                        if is_usage_limit(notice := ProviderError(f"Antigravity CLI: {held.strip().lstrip('⚠️ ')}")):
+                            raise notice
+                        yield held
                     usage = data.get("usage") or {}
                     self.timing.input_tokens = usage.get("inputTokens")
                     self.timing.output_tokens = usage.get("outputTokens")
@@ -507,6 +518,11 @@ class AgyProvider:
                     if isinstance(text, str) and text:
                         chosen = sid
                         self.timing.mark_token()
+                        if held is not None:
+                            held += text
+                            if not held.strip() or held.lstrip().startswith("⚠"):
+                                continue
+                            text, held = held, None
                         yield text
         finally:
             for sid, task in runs.items():

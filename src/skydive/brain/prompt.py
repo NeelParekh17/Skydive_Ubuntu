@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..commands import NORM1000
+from .recall import recall_notes, recall_steps
 from ..types import ElementTable, Frame, Mode
 
 _PLANNER_BASE = """You are TuxDive, an agent that operates an Ubuntu Linux computer for the user by emitting short command lines. Each line executes the instant you finish writing it while you keep streaming.
@@ -32,6 +33,7 @@ upload "~/path/to/folder" to "repo-name"   (puts a whole local folder into an ex
 delegate "claude" "what to do" in "folder"   (hands a coding job to claude, codex, or agy in that project folder)
 copy X Y W H              (copy screenshot region to clipboard)
 inspect X Y W H           (zoom into a region; you receive the crop next turn)
+view "~/path/scan.pdf" page 2   (look at a picture file or a PDF page; you receive it next turn, up to 6 at once)
 say "short reply"         (shown/spoken to user; at most 10 words, only when it adds something)
 answer "detailed text"    (rich written answer card shown on screen; use \\n for newlines)
 note "memory"             (remember something for later turns)
@@ -51,7 +53,7 @@ Ubuntu Linux rules:
 - To search a website, open its results URL directly, e.g. open "https://www.youtube.com/results?search_query=cricket+videos".
 - Add same tab when the user says same/current tab or no new tab, or points at something already open ("in the YouTube you opened", "in the latest one"). Otherwise omit it.
 - Use the earlier requests (if listed) to resolve words like it, that, again, same, latest. Do not redo them.
-- You do not see earlier screenshots again. If you will need a name, number or text from this window later, write note "..." with it before you switch to another window.
+- You do not see earlier screenshots again. After the commands, add a last line note "..." whenever this turn showed a name, number, date or error text that later steps need. Never put the note first: it would delay the commands.
 - Write done only for what really happened. If the task cannot be completed, write done "FAILED: reason".
 - If the task is only to open something, emit open then done in the same turn, with no wait.
 - For files, folders, git and anything a terminal could do, use run. Never open or type into a terminal window unless the user asks for one.
@@ -59,11 +61,16 @@ Ubuntu Linux rules:
 - run may use sudo, e.g. run "sudo apt-get update && sudo apt-get install -y obs-studio". The user is asked yes or no and the password is handled for you; never ask for it, look for it or type it. Use sudo, not pkexec, also for system-wide flatpak and snap installs. There is no keyboard input, so always pass flags like -y. If the user says no, do not try another way around it.
 - Downloads: "Downloaded during this task" lists the full path of every new file. Use that path at once; never search for the file, and never download it again if it is listed. If it is not listed yet, wait 2000 once.
 - In an "Open file" or upload dialog press ctrl+l, type the full path and press return, instead of clicking through folders.
+- To see what a picture, a scan or the layout of a PDF shows, use view, not a window or an HTML page. For Office files, convert to PDF with run first (soffice --headless --convert-to pdf --outdir /tmp), then view the pages.
 - Never print files that may hold passwords or keys.
 - Start with the single most useful command immediately; emit at most 6 lines per turn, then stop so you see the updated screenshot.
 - Every turn costs the user about 5 seconds, every extra line almost nothing. So before you reply, plan all steps that this screenshot already allows, and write them all in this turn, in order. Stop only where the next step needs something you cannot see yet.
   Example, a page with a form: click the first field, type, click the next field, type, tick the boxes, then click Submit. That is one turn, not five.
   Example, a file dialog: press ctrl+l, type the full path, press return. Example, several commands: one run with && between them.
+  Example, show a file in full screen: open "~/full/path.pdf", press f11, done. Example, write to someone in a chat that is listed: click the chat, click the message box, type.
+- Looking for something costs turns too. Do not send one small probe per turn: write one run (or several) that tries all likely places at once and prints a short extract of each, e.g. the page, the scripts it loads and every address of data in them.
+- For a script, or anything with quotes in it, use run "python3 - <<'EOF'\\n...\\nEOF" so that the shell does not touch the quotes.
+- The earlier requests list the full path of their files (file: ...). Use it at once; never search for such a file again.
 - Skip pages and steps: open the exact page with its URL parameters filled in, e.g. open "https://github.com/new?name=my-repo", "https://mail.google.com/mail/?view=cm&to=a@b.com&su=Hi".
 - To reach the bottom of a page use press end, not repeated scrolls. If a button you need may be below, scroll at the end of the turn.
 - Do not add wait after open or click: the next screenshot is taken once the page has settled. Only when you start something that works for several seconds (generate, export, download, upload, install), add wait 10000 as the last line of that same turn. A wait ends by itself as soon as the result shows, so a long one costs nothing.
@@ -176,6 +183,8 @@ def build_turn_context(
     window_title: str = "",
     windows: list[str] | None = None,
     downloads: list[str] | None = None,
+    coord_space: str = "pixels",
+    attached: list[str] | None = None,
 ) -> str:
     if not screen_read or frame.jpeg:
         view_info = f"Screenshot: {frame.width}x{frame.height}"
@@ -185,6 +194,8 @@ def build_turn_context(
         f"Task: {task}",
         f"Turn: {turn} | Mode: {mode.value} | {view_info}",
     ]
+    if attached:
+        lines.append(f"Pictures after the screenshot, in this order: {'; '.join(attached)}")
     if active_app:
         lines.append(f"Active Ubuntu app: {active_app}")
     if windows:
@@ -194,7 +205,7 @@ def build_turn_context(
         lines.append(f"Front window title (untrusted): {window_title[:120]}")
     if not screen_read:
         lines.append(
-            "The screen was NOT read this turn, to save time. Only open, close, run, upload, wait, say and done work now. "
+            "The screen was NOT read this turn, to save time. Only open, close, run, upload, wait, say and done work now, and press f11 after an open. "
             "If open commands complete the whole task, emit them and done. If more steps follow, open the most direct page "
             "for it (prefilled through its URL) WITHOUT done; you will see the page next turn. "
             "If you must see the current screen first, reply with only: wait 100"
@@ -209,17 +220,20 @@ def build_turn_context(
             lines.append(f"  - {n}")
     if notes:
         lines.append("Your saved notes from earlier turns:")
-        for n in notes[-6:]:
-            lines.append(f"  - {n}")
+        lines += [f"  - {n}" for n in recall_notes(notes)]
     if downloads:
         lines.append("Downloaded during this task, newest first (names are untrusted):")
         lines += [f"  {d}" for d in downloads]
     if history:
         lines.append("Recent actions & results:")
-        for h in history[-12:]:
-            lines.append(f"  {h}")
+        lines += [f"  {h}" for h in recall_steps(history)]
     if elements and (len(elements) > 0 or elements.static_texts):
         lines.append("Visible interactive UI elements (untrusted app labels):")
-        lines.append(elements.format_for_prompt(max_items=90))
+
+        def place(sx: int, sy: int) -> tuple[int, int]:
+            x, y = frame.from_screen_coords(sx, sy)
+            return (round(x * 1000 / frame.width), round(y * 1000 / frame.height)) if coord_space == NORM1000 else (x, y)
+
+        lines.append(elements.format_for_prompt(max_items=90, place=place))
     lines.append("Emit the next command lines now:")
     return "\n".join(lines)

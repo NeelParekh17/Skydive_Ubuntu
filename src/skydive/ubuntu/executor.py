@@ -45,10 +45,12 @@ from .env import has_desktop, is_wayland
 from .github import UploadError, execute_upload, find_folder, plan_upload
 from .keys import combo_to_xdotool, to_x11_keysym_name
 from .portal import PortalInput, PortalUnavailable
+from .file_view import view_file
 from .shell import ASKPASS_TITLE, is_terminal, needs_admin, run_shell
 from .fields import Field, FieldReader, missing_end
 from .windows import close_window, describe_window, find_one, is_app
 
+FOCUS_FOLLOWS_S = 0.4  # after a press through accessibility, an app moves the keyboard within this time
 LOST_FOCUS = (
     "another window took the keyboard for a moment while typing, so some of the text may be missing. "
     "Look at the field. If the text is not complete, select everything in it and type the whole text again"
@@ -217,11 +219,13 @@ class UbuntuExecutor:
         self.before_action: Image.Image | None = None  # small picture from just before the last action
         # `wait` ends once something has changed; only the planner sets this, a script gets the time it asked for
         self.short_waits = False
+        self.wait_cut_short = False  # the last `wait` ended early, because something new had appeared
         self.nothing_done = False  # nothing was done since the model's last look, so all that is new since then counts
         self._seen_xids: set[int] | None = None  # windows from before the last actions, see raise_opened_window
         self._acted_on: RunningWindow | None = None
         self.fields = FieldReader(off=fake)
         self._typed_in: int | None = None  # number of the field that the command before this one typed into
+        self._pressed: tuple[int | None, float] | None = None  # focus before a press through accessibility, and when that was
         # The screen before the click into the field that is being filled in, and where the mouse was then
         self._before_field: tuple[Image.Image, tuple[int, int]] | None = None
         self._field_frame: Frame | None = None  # what the model saw when it chose that click
@@ -527,6 +531,21 @@ class UbuntuExecutor:
         front = next((w for w in list_running_windows() if w.active), None)
         return field if front is not None and front.pid == field.pid and not is_terminal(front.app_name) else None
 
+    def _let_focus_follow(self) -> None:
+        """Before keys that follow a press through accessibility: wait until the app has moved the keyboard.
+
+        Text Editor needs a moment for its new tab. Typed at once, the text went into the document that was open before."""
+        pressed, self._pressed = self._pressed, None
+        if pressed is None:
+            return
+        number, since = pressed
+        while (left := since + FOCUS_FOLLOWS_S - time.monotonic()) > 0 and not self.should_stop():
+            field = self.fields.field()
+            if field is not None and number is not None and field.number != number:
+                time.sleep(0.05)
+                return
+            time.sleep(min(left, 0.03))
+
     def _type_into(self, start: Field, text: str) -> tuple[bool, str]:
         """Type into a field that can be read, and read it back. An end that got lost is typed again."""
         rest, before, lost = text, start.text, start.lost
@@ -733,6 +752,7 @@ class UbuntuExecutor:
 
         # ---- Communication, memory, timing & Guide overlay shapes (work in all modes) ----
         if v == "wait":
+            self.wait_cut_short = False
             if self.short_waits and a["ms"] >= 1500 and mode == Mode.DRIVE and not self.fake:
                 started = time.time()
                 try:
@@ -744,6 +764,7 @@ class UbuntuExecutor:
                         should_stop=self.should_stop,
                     )
                     took = (time.perf_counter() - t0) * 1000
+                    self.wait_cut_short = bool(why)
                     said = f"waited {took:.0f}ms, then {why}" if why else f"waited {a['ms']}ms, nothing new appeared"
                     return ExecResult(True, summary=said, duration_ms=took)
                 except Exception:
@@ -779,6 +800,20 @@ class UbuntuExecutor:
         if v == "clear":
             self._emit_overlay(OverlayShape(kind="clear"))
             return ExecResult(True, summary="cleared overlay", duration_ms=(time.perf_counter() - t0) * 1000)
+
+        if v == "view":
+            if self.fake:
+                return ExecResult(True, summary=f"[fake] {cmd.raw}")
+            try:
+                shot = await asyncio.to_thread(view_file, a["text"], a["page"])
+            except (ValueError, OSError) as exc:
+                return ExecResult(False, error=str(exc), duration_ms=(time.perf_counter() - t0) * 1000)
+            return ExecResult(
+                True,
+                summary="attached to the next turn",
+                inspect_frame=shot,
+                duration_ms=(time.perf_counter() - t0) * 1000,
+            )
 
         if v == "inspect":
             src = frame if frame.jpeg else (self.capturer.capture(force=True) if self.capturer else None)
@@ -1001,6 +1036,7 @@ class UbuntuExecutor:
                 "el_right_click": "right_click",
                 "el_select": "select",
             }
+            focus = await asyncio.to_thread(self.fields.field) if v == "el_press" and mode == Mode.DRIVE and not self.fake else None
             ok = False
             err = ""
             stale = False
@@ -1065,6 +1101,8 @@ class UbuntuExecutor:
             if ok:
                 popup_opened = live_x11 and bool(set(list_override_popups()) - before_popups)
                 unsure = v == "el_press" and not self.fake and self._is_switch(el)
+                if v == "el_press" and mode == Mode.DRIVE and not self.fake:
+                    self._pressed = (focus.number if focus else None, time.monotonic())
                 return ExecResult(
                     True,
                     summary=f"{backend_lbl} {act_map.get(v, v)} #{el.id} ({el.describe()})"
@@ -1229,6 +1267,9 @@ class UbuntuExecutor:
         if v != "release" and not self.focus_work_window():
             return ExecResult(False, error="the app window is gone or could not be focused")
 
+        if v in {"type", "press"}:
+            await asyncio.to_thread(self._let_focus_follow)
+        self._pressed = None
         if v == "type":
             ok, msg = await asyncio.to_thread(self._type_and_check, a["text"])
             return ExecResult(ok, summary=msg, error="" if ok else msg, duration_ms=(time.perf_counter() - t0) * 1000)

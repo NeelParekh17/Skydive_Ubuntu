@@ -26,7 +26,7 @@ mkdir -p "$STAGE/DEBIAN" \
          "$STAGE/usr/share/icons/hicolor/scalable/apps"
 
 # Copy clean source tree (excluding local caches, venvs, git history, voice recordings)
-cp -r src scripts pyproject.toml README.md "$STAGE/opt/skydive-ubuntu/"
+cp -R src scripts pyproject.toml README.md "$STAGE/opt/skydive-ubuntu/"
 [[ -f LICENSE ]] && cp LICENSE "$STAGE/opt/skydive-ubuntu/"
 [[ -f THIRD_PARTY_NOTICES.md ]] && cp THIRD_PARTY_NOTICES.md "$STAGE/opt/skydive-ubuntu/"
 find "$STAGE/opt/skydive-ubuntu" -type d -name "__pycache__" -exec rm -rf {} +
@@ -75,7 +75,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: TuxDive Contributors <https://github.com/NeelParekh17/TuxDive>
 Depends: python3 (>= 3.11), python3-venv, python3-gi, gir1.2-atspi-2.0, at-spi2-core, pulseaudio-utils, xdg-utils, zenity, gnome-keyring, libsecret-1-0
-Recommends: pkexec, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, xdg-desktop-portal-gnome, speech-dispatcher, espeak-ng, gnome-shell-extension-appindicator
+Recommends: pkexec, xdotool, xclip, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, xdg-desktop-portal-gnome, speech-dispatcher, espeak-ng, poppler-utils, gnome-shell-extension-appindicator
 Description: Open-source voice and screen computer-use agent for Ubuntu Linux
  Model-agnostic desktop AI companion and computer-use agent built natively for
  Ubuntu Linux (X11 and GNOME Wayland) with AT-SPI2 Background mode, click-through

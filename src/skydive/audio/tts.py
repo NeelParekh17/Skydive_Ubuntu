@@ -409,6 +409,11 @@ class LocalSpeaker:
             return False
         return True
 
+    @property
+    def unfinished(self) -> bool:
+        """There is more to say: it speaks, or fell silent only because someone seemed to talk."""
+        return self.speaking or self._cut is not None
+
     def speak(self, text: str, *, force: bool = False) -> None:
         if not text.strip():
             return

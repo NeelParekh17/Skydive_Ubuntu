@@ -4,6 +4,31 @@ All notable changes to **TuxDive** (called Skydive Ubuntu up to 0.2.3) are docum
 
 ## [Unreleased]
 
+### Added
+- **TuxDive can look at a picture file or a PDF page directly** (`view "~/scan.pdf" page 2`), without opening a window for it. Like reading a file with `run`, this asks first if confirmations are on, and is off in Guide and Private mode. PDF pages need `pdftoppm` (package `poppler-utils`).
+
+### Changed
+- **Long tasks no longer forget what they have read.** The model used to see only its last 12 steps and 6 notes, so it read the same files again and again. Now recent results stay whole, older steps are listed in short, and far more notes are kept. The model also writes down facts that later steps need.
+- **A long or detailed task, or one done mostly through commands and files, is checked before it ends.** The model is told to do so along the way, in the turn that makes the result. Only if it did not look is it asked once more at the end (about 10 s).
+- **"Open that PDF in full screen" needs no model**, if it is clear which file of an earlier request is meant. The model is also told the full paths of those files, so it no longer searches for them.
+- The model is asked to do more in each step, and a second wait in a row also ends as soon as something appears.
+- **Less time between steps**: no wait for the screen after a command that runs in the background, windows are read faster, and the next request to Gemini is prepared while the last reply still comes in.
+- "Put it in full screen" and "exit full screen" work at once, without the model, in the document and image viewer, terminal and text editor; in a browser say "put the window in full screen".
+- If the same screen keeps coming back, the model is told so.
+- Up to 16,000 characters of a command's output reach the model (before: 2,500), and scripts may have 20,000 characters (before: 4,000).
+
+### Fixed
+- **Reading a web page with a command no longer asks each time.** `curl ... | python3 -c '...'` was taken for running a downloaded script. It still asks if the written-out program could run the download, open files or start other programs.
+- **Spoken questions no longer read shell commands aloud** (they are on the screen), and while one is open only a yes, a no, a correction or "Hey TuxDive" counts. The echo of the command used to be queued as the next request.
+- **"Stop" while an answer is read aloud only silences it.** It also ended the conversation, so the next request needed "Hey TuxDive" again. To end the conversation, say "stop" once more, "that's all" or "goodbye".
+- **Spoken answers no longer break off again and again when there are quiet voices or sounds in the room.** TuxDive fell silent at every sound like speech and only then checked whether it was loud enough to be you. Now a sound far quieter than your voice does not pause it. "Stop" and "Hey TuxDive" still work at any volume.
+- **TuxDive no longer answers its own voice.** The filter that removes its voice from the microphone needed about 8 s of speech to learn the room, longer than most replies. It now learns within a second or two and also hears you better while it talks. Noise of the room between two of its words no longer counts as you. An echo in which a word was misheard ("food indigo" for "Mood Indigo") is recognized too.
+- **Positions of buttons were given to the model in another scale than the one it answers in**, which led to clicks beside the target or outside the screen.
+- `open "file:///..."` was refused; it now opens the file.
+- When the Antigravity account has no credits left, TuxDive says so at once. It used to ask the model again and then report that "the model stopped without finishing".
+- **Text typed right after pressing a button such as "New tab" could land in the document that was open before.** TuxDive now waits until the app has moved the keyboard, for at most 0.4 s.
+- **A task no longer stands still when nobody types the administrator password.** The window closes after 2 minutes and the task goes on without administrator rights. Before, it could wait for 30 minutes.
+
 ## [0.2.4] - 2026-12-22
 
 **Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.4_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.4_amd64.deb`. It downloads Python packages, so this takes a few minutes. If you have 0.2.2 or 0.2.3, click "Update now" in the app instead. This is the first version with the new name.

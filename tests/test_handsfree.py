@@ -325,6 +325,24 @@ def test_own_voice_is_told_apart_from_the_user():
     assert not is_own_voice("open Firefox", "")
 
 
+def test_own_voice_is_recognized_although_a_word_was_misheard():
+    """All four were taken for requests on 2026-12-23, and each reply to them caused the next one."""
+    from skydive.audio.handsfree import is_own_voice
+
+    page = "You're already on the Mood Indigo 2026 Events page. Categories available: Concerts, Proshows"
+    question = "Which category or event would you like to check?"
+    assert is_own_voice("food indigo 2026", page)
+    assert is_own_voice("you're already on the move", page)
+    assert is_own_voice("Which category or event would you like to be?", question)
+    assert is_own_voice("Events for today, Deck 23", "Mood Indigo 2026, Events for Today (Dec 23, 2026)")
+    assert is_own_voice("I'm glad to hear it.", "Glad to hear it! Let me know what's next.")  # a word too many
+    # The user, talking over it about the same things
+    assert not is_own_voice("open the Mood Indigo events page", "Opened the Mood Indigo Events page.")
+    assert not is_own_voice("show me the concerts for today", page)
+    assert not is_own_voice("what are the events for 23rd December", page)
+    assert not is_own_voice("no the other category", question)
+
+
 def test_a_question_holds_no_word_that_means_yes():
     """With the microphone on while Skydive talks, a leftover echo of its own question must not approve anything."""
     from skydive.gui.app import ASK
@@ -615,3 +633,65 @@ def test_so_stop_means_stop():
 
     assert is_stop("So stop.") and is_stop("So, stop it now")
     assert not is_stop("so stop the recording")
+
+
+def test_only_an_answer_counts_while_a_question_is_open():
+    """The echo of "curl -sL https" was queued as the next request, once for each question."""
+
+    def heard(text):
+        return VoiceRouter().route(text, busy=True, confirming=True, take_next=True)[0]
+
+    assert heard("and curl SLHTT.") == heard("Pearl SL HDT.") == "ignore"
+    assert heard("yes") == "yes"
+    assert heard("no") == "no"
+    assert heard("no, use the other page") == "steer"
+    assert heard("Hey TuxDive, open the terminal") == "steer"
+    assert VoiceRouter().route("open the terminal", busy=True, take_next=True)[0] == "next"
+
+
+def test_spoken_question_leaves_out_the_command():
+    from skydive.audio.spoken import spoken_reason
+
+    said = spoken_reason("dangerous shell command (curl -sL https://moodi.org/events | pyth)")
+    assert "curl" not in said and "http" not in said and "dangerous" in said
+    assert spoken_reason("runs as administrator (sudo)").startswith("runs as administrator")
+
+
+@pytest.mark.parametrize("levels, interrupted", [([0x01], 0), ([0x20], 1), ([0x01, 0x20], 1)])
+def test_only_a_voice_as_loud_as_the_user_interrupts_a_reply(monkeypatch, levels, interrupted):
+    """From voice.log: ten quiet sounds in the room made one answer pause again and again."""
+
+    class Voice:
+        def __call__(self, frame):
+            return 1.0 if max(frame) > 0 else 0.0
+
+    monkeypatch.setattr("skydive.audio.handsfree._Silero", Voice)
+    n = FRAME_BYTES
+    sound = "+".join(f"bytes([0,{lvl}])*({n}//2)*30" for lvl in levels)
+    code = f"import sys,time;w=sys.stdout.buffer;w.write(bytes({n}*10)+{sound}+bytes({n}*60));w.flush();time.sleep(20)"
+    router = VoiceRouter()
+    router.route("Hey TuxDive, open Canva", loudness=0.2)
+    starts, heard = [], []
+    listener = HandsFreeListener(
+        transcribe=lambda *_: "what a nice day",
+        on_text=lambda _t, _ms, _c, loudness: heard.append(loudness),
+        on_speech_start=lambda: starts.append(1),
+        is_quiet=router.is_quiet,
+        own_speech=lambda: "The university has a good reputation",
+        command=[sys.executable, "-c", code],
+    )
+    listener.start()
+    end = time.monotonic() + 10
+    while not heard and time.monotonic() < end:
+        time.sleep(0.02)
+    listener.stop()
+    assert len(heard) == 1 and len(starts) == interrupted
+
+
+def test_own_voice_does_not_keep_an_utterance_open():
+    seg = Segmenter(lambda _f: 0.9)
+    frame = b"\x00\x10" * (FRAME_BYTES // 2)
+    for _ in range(12):
+        seg.feed(frame, over_speech=True, user=True)
+    assert seg.active
+    assert any(seg.feed(frame, over_speech=True, user=False) for _ in range(40))

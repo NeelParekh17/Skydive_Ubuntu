@@ -12,6 +12,7 @@ import re
 import subprocess
 import threading
 import time
+from difflib import SequenceMatcher
 from typing import Any, Callable
 
 from ..instant import match_instant
@@ -48,6 +49,10 @@ UNFINISHED_S = 4.0
 ASK = "Should I do that?"
 ASK_S = 15.0  # a yes or no to "Should I do that?" counts this long
 MAYBE_UNFINISHED_S = 1.2  # "open it in …" may go on, but may also be all
+
+OWN_VOICE_MATCH = 0.8  # words heard while TuxDive speaks that are this similar to its own are its echo
+# One of these that TuxDive is not saying itself shows that the user talks: "open the events page" over "Opened the events page"
+_COMMAND_WORDS = frozenset("open close click press type go show list find search play pause scroll run send write read delete stop no not dont wait instead yes tell switch select choose".split())
 
 LOCAL_STT = {"parakeet", "local", "faster-whisper", "whisper", "whisper-local", "fake"}
 
@@ -133,9 +138,30 @@ def repeats_request(text: str, task: str) -> bool:
     return len(said) >= 4 and len(doing) >= 6 and f" {' '.join(said)} " in f" {' '.join(doing)} "
 
 
+def _words(text: str) -> list[str]:
+    """Like _plain, but with the numbers."""
+    return re.sub(r"[^a-z0-9\s]", " ", text.lower().replace("'", "").replace("’", "")).split()
+
+
 def is_own_voice(text: str, spoken: str) -> bool:
     """True if `text`, heard while TuxDive was saying `spoken`, is only a piece of that: a trace of echo, not the user."""
-    return bool(spoken) and f" {_plain(text)} " in f" {_plain(spoken)} "
+    if not spoken:
+        return False
+    if f" {_plain(text)} " in f" {_plain(spoken)} ":
+        return True
+    # An echo is easily misheard by a word: "food indigo 2026" for "Mood Indigo 2026"
+    heard, said = _words(text), _words(spoken)
+    if len(heard) < 3 or (_COMMAND_WORDS & set(heard)) - set(said):
+        return False
+    # The fewest changes that turn a piece of `said` into `heard`: a word more or less counts 1, a similar one a part of it
+    costs = [0.0] * (len(said) + 1)
+    for n, word in enumerate(heard, 1):
+        row = [float(n)]
+        for i, own in enumerate(said):
+            other = 0.0 if word == own else 1 - SequenceMatcher(None, word, own).ratio()
+            row.append(min(costs[i] + other, costs[i + 1] + 1, row[i] + 1))
+        costs = row
+    return min(costs) <= (1 - OWN_VOICE_MATCH) * len(heard) + 1e-9
 
 
 def _answer(plain: str) -> str:
@@ -223,7 +249,7 @@ class VoiceRouter:
         "quiet" is speech far quieter than the user's. Without the wake phrase it is someone else, and not for TuxDive."""
         addressed = bool(_WAKE.search(text))
         invited = self.armed and not self._held  # "Hey TuxDive" was just said, or the microphone button pressed
-        if not (addressed or invited or _WAKE_MISHEARD.match(text) or self._stops(text)) and self._is_quiet(loudness):
+        if not (addressed or invited or _WAKE_MISHEARD.match(text) or self._stops(text)) and self.is_quiet(loudness):
             return "quiet", ""
         after_request, self._just_asked = self._just_asked, ""
         action, said = self._route(text, busy=busy, confirming=confirming, take_next=take_next)
@@ -244,7 +270,8 @@ class VoiceRouter:
             self._user_level = 0.7 * known + 0.3 * loudness if known else loudness
         return action, said
 
-    def _is_quiet(self, loudness: float) -> bool:
+    def is_quiet(self, loudness: float) -> bool:
+        """Far quieter than the user: someone else, a TV, or what is left of TuxDive's own echo."""
         return 0 < loudness < self._user_level * QUIETER_THAN_USER
 
     @staticmethod
@@ -310,6 +337,8 @@ class VoiceRouter:
                 self.arm()
                 return "armed", ""
             return "ignore", ""
+        if confirming and unaddressed and not _CORRECTS.search(said):
+            return "ignore", ""  # only a yes, a no or a correction answers the question; the rest is often its echo
         said = f"{self._held} {said}".strip()
         if unaddressed and _RISKY.search(said):
             self._held, self._held_unaddressed, self.armed_until = "", False, 0.0
@@ -429,6 +458,11 @@ class Segmenter:
         return self._silent * FRAME_S if self.active else 0.0
 
     @property
+    def level(self) -> float:
+        """How loud it is right now, over LEVEL_FRAMES."""
+        return sum(self._levels) / len(self._levels) if self._levels else 0.0
+
+    @property
     def so_far(self) -> bytes:
         return b"".join(self._buf)
 
@@ -446,7 +480,7 @@ class Segmenter:
         self._clock += 1
         level = compute_rms_level(frame)
         self._levels = [*self._levels, level][-LEVEL_FRAMES:]
-        steady = sum(self._levels) / len(self._levels)
+        steady = self.level
         prob = self._prob(frame)
         if not self.active:
             self._pre = (self._pre + [frame])[-(PRE_ROLL_OVER_SPEECH if over_speech else PRE_ROLL_FRAMES) :]
@@ -461,7 +495,9 @@ class Segmenter:
                 self._goes_on = self._ended_at is not None and (self._clock - self._ended_at) * FRAME_S <= CONTINUES_S
             return None
         self._buf.append(frame)
-        # Once speaking, a lower score still counts as speech; much quieter sound does not
+        # Once speaking, a lower score still counts as speech; much quieter sound does not, nor does TuxDive's own voice
+        if over_speech and not user:
+            prob = 0.0
         if prob >= 0.35 and len(self._levels) == LEVEL_FRAMES:
             self._loud = max(self._loud, steady)
         if prob >= 0.35 and level >= self._peak * QUIETER_THAN_SPEAKER and steady >= self._loud * BACKGROUND_LEVEL:
@@ -659,6 +695,7 @@ class HandsFreeListener:
         is_complete: Callable[[str], bool] = lambda _text: False,
         on_level: Callable[[float], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
+        is_quiet: Callable[[float], bool] = lambda _level: False,
         on_nothing: Callable[[], None] = lambda: None,
         own_speech: Callable[[], str] = lambda: "",
         own_audible: Callable[[], bool] = lambda: False,
@@ -678,6 +715,7 @@ class HandsFreeListener:
         self._early = (0, "", 0.0)  # (pause, text, ms it took) of the last look during a pause
         self._on_level = on_level
         self._on_speech_start = on_speech_start
+        self._is_quiet = is_quiet  # too quiet to be the user: no reason for TuxDive to fall silent
         self._on_nothing = on_nothing  # what seemed to be speech held no words, or only TuxDive's own
         self._own_speech = own_speech  # what TuxDive is saying right now, or ""
         self._own_audible = own_audible  # and whether that can be heard already
@@ -782,6 +820,7 @@ class HandsFreeListener:
         assert proc.stdout is not None
         count, muted_until = 0, 0.0
         looked = False  # this pause was already sent for a first transcript
+        announced = False  # on_speech_start was called for this utterance
         delayed: list[bytes] = []
         over = own = ""  # what TuxDive was saying when the user began to talk
         recent, recent_until = "", 0.0  # the same, and for a moment after it
@@ -828,6 +867,10 @@ class HandsFreeListener:
                         pcm = segmenter.finish()
             if not was_active and segmenter.active:
                 over = own or (recent if now < recent_until else "")
+                announced = False
+            talking = segmenter.active and segmenter.silent_s == 0.0 and user
+            if talking and not announced and not self._is_quiet(segmenter.level):
+                announced = True
                 self.speaking = True  # before TuxDive falls silent, so that nothing else starts to talk in between
                 if self._on_speech_start is not None:
                     try:

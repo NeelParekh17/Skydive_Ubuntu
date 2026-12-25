@@ -145,8 +145,37 @@ def normalize_shell_text(text: str) -> str:
     return s
 
 
+# `curl ... | python3 -c '...'` with the program written out: what was downloaded is read as data and never run
+_READS_DATA = re.compile(
+    r"""\|\s*python3?\s+-c\s+(?:'(?P<single>[^']*)'|"(?P<double>(?:[^"\\]|\\.)*)")(?=\s*(?:$|[|;)]|&&|2>&1|2>/dev/null))""", re.S
+)
+_DATA_MODULES = frozenset("sys re json html csv math collections datetime itertools textwrap".split())
+_IMPORT = re.compile(r"(?:\bfrom\s+([\w.]+)\s+)?\bimport\s+([\w., \t]+)")
+# Ways for a program to run text, reach other modules or touch files
+_CAN_DO_MORE = re.compile(
+    r"\b(?:exec|eval|compile|open|input|getattr|setattr|globals|locals|vars|builtins|bltns|modules|importlib|os|subprocess"
+    r"|system|popen|breakpoint|help|codecs|settrace|setprofile|string|formatter|get_field|enum|types|operator)\b|__|\._|\bf_\w", re.I
+)
+
+
+def _only_reads(m: re.Match[str]) -> str:
+    """`| cat` for a program that can only work on its input and print, else the text as it was."""
+    code = m["single"] if m["single"] is not None else m["double"]
+    if m["single"] is None and re.search(r"[`$]", code):
+        return m[0]  # the shell would put something else in there
+    code = unicodedata.normalize("NFKC", code)
+    if _CAN_DO_MORE.search(code) or len(re.findall(r"\bimport\b", code)) != len(imports := _IMPORT.findall(code)):
+        return m[0]
+    for source, names in imports:
+        used = [source] if source else [n.split()[0] if n.split() else "" for n in names.split(",")]
+        if not set(used) <= _DATA_MODULES:
+            return m[0]
+    return "| cat"
+
+
 def danger_reason(text: str) -> str | None:
     """Why this text always needs the user's yes, or None if it holds no dangerous shell command."""
+    text = _READS_DATA.sub(_only_reads, text)
     for candidate in (text, normalize_shell_text(text)):
         if m := _LINUX_DANGER.search(candidate):
             found = m.group(0).strip()[:40]
@@ -210,6 +239,9 @@ class SafetyGate:
         # 1. Guide mode hard enforcement
         if mode == Mode.GUIDE and cmd.verb not in GUIDE_VERBS:
             return Verdict("deny", f"Guide mode never executes '{cmd.verb}'", risk_score=1.0)
+
+        if cmd.verb == "view":  # like `run "cat ..."`: what is in the file goes to the AI model
+            return self._maybe_confirm("shows this file to the AI model", 0.9)
 
         # Non-mutating commands (say, answer, note, done, wait, inspect, move, Guide shapes)
         if cmd.verb not in MUTATING:

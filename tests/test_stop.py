@@ -185,3 +185,33 @@ def test_a_request_right_after_stop_waits_for_the_task_to_end(app, monkeypatch):
     app._ui_voice_heard("Show the recent chats.", 1.0)
     assert app._next_voice_task == "Show the recent chats."
     app.listener = None
+
+
+@pytest.mark.parametrize("spotted", [True, False])
+@pytest.mark.parametrize("cut", [True, False])
+def test_stop_while_an_answer_is_read_keeps_the_conversation_open(app, monkeypatch, spotted, cut):
+    """From voice.log: "stop" silenced an answer, and the next request was ignored without the wake phrase."""
+    app.config.hands_free, app.listener = True, object()
+    done = []
+    monkeypatch.setattr(app, "_start_voice_task", lambda text, _ms: done.append(text))
+    app.voice.follow(60)
+    if cut:  # the listener has already silenced it, as the user began to talk
+        app.speaker._cut = (b"\1\0", 24000, [])
+    else:
+        app.speaker._synthesizing, app.speaker._give_up_at = True, time.monotonic() + 60
+    if spotted:
+        app._ui_stop_spotted()
+    app._ui_voice_heard("Stop.", 1.0)
+    assert app.voice.following and not app.speaker.unfinished
+    app._ui_voice_heard("Show the recent chats.", 1.0)
+    assert done == ["Show the recent chats."]
+    app.listener = None
+
+
+def test_goodbye_while_an_answer_is_read_ends_the_conversation(app):
+    app.config.hands_free, app.listener = True, object()
+    app.voice.follow(60)
+    app.speaker._cut = (b"\1\0", 24000, [])
+    app._ui_voice_heard("That's all.", 1.0)
+    assert not app.voice.listening and not app.speaker.unfinished
+    app.listener = None

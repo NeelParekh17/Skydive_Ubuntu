@@ -36,6 +36,11 @@ def answer(mid, sid, text, nth):
         send(id=mid, error=dict(code=-32000, message="Your AI credits balance is too low to continue."))
     elif "FAIL" in text:
         send(id=mid, error=dict(code=-32603, message="Internal error", data="boom"))
+    elif "NOTICE" in text:
+        words = ["\\n", "\\u26a0 ", "Your AI credits balance is too low", " to continue.\\n"] if "CREDITS" in text else ["\\n\\u26a0", " careful"]
+        for t in words:
+            update(sessionUpdate="agent_message_chunk", content=dict(type="text", text=t))
+        send(id=mid, result=dict(stopReason="end_turn"))
     elif "TOOL" in text:
         update(sessionUpdate="tool_call", name="run_command", status="in_progress")
         time.sleep(1)
@@ -213,6 +218,14 @@ def test_errors_surface_with_a_prewarmed_process(stub_agy, tmp_path, text, asked
     exc = asyncio.run(go())
     assert len((tmp_path / "asked").read_text().splitlines()) == asked
     assert is_usage_limit(exc) is (text == "LIMIT")
+
+
+def test_a_used_up_limit_sent_as_a_reply_is_an_error(stub_agy):
+    """`agy` sends it as if the model had said it; TuxDive then asked three times for commands instead of telling the user."""
+    with pytest.raises(ProviderError, match="credits balance") as err:
+        asyncio.run(_ask(AgyProvider(), "NOTICE CREDITS"))
+    assert is_usage_limit(err.value)
+    assert asyncio.run(_ask(AgyProvider(), "NOTICE")) == "\n⚠ careful"  # other replies that start like this stay
 
 
 def test_usage_limit_is_said_in_plain_words():

@@ -130,3 +130,42 @@ def test_things_inside_an_app_are_not_looked_up_as_apps(text):
 @pytest.mark.parametrize("text", ["open Google Chat", "open Mail", "open Videos", 'open "Last Light"'])
 def test_apps_and_folders_with_such_names_still_open(text):
     assert match_instant(text).kind == "open"
+
+
+def test_full_screen_needs_no_model():
+    for text in ("Put it in full screen", "make it fullscreen", "full screen", "go full screen", "Show the PDF in full screen."):
+        i = match_instant(text, app_name="Document Viewer")
+        assert i is not None and i.keys == ("f11",) and i.text == "full screen", text
+    assert match_instant("exit full screen", app_name="Document Viewer").text == "leave full screen"
+    assert match_instant("put the window in full screen", app_name="Firefox") is not None
+    # "it" may be a video on the page, and in other apps F11 may do something else
+    assert match_instant("put it in full screen", app_name="Firefox") is None
+    assert match_instant("put it in full screen", app_name="LibreOffice Calc") is None
+    assert match_instant("open the video in full screen", app_name="Document Viewer") is None
+
+
+def test_programs_that_open_a_window_are_told_from_background_work():
+    from skydive.brain.loop import _LAUNCHES
+
+    for text in ("xdg-open a.pdf", "gedit a.txt &", "nohup vlc a.mp4"):
+        assert _LAUNCHES.search(text), text
+    for text in ("ls -la && pwd", "make 2>&1 | tail -3", "curl -s 'https://x.org/?a=1&b=2'", "cmd &> log"):
+        assert not _LAUNCHES.search(text), text
+
+
+def test_a_file_that_is_named_only_by_its_kind():
+    from skydive.instant import LastFile, match_last_file
+
+    pdf = LastFile("pdf", True, "that")
+    for text in (
+        "Now open that particular PDF in fullscreen",
+        "open that PDF in full screen",
+        "Okay, now open the last PDF in full screen.",
+        "open the PDF you just created in full screen mode",
+        "Can you show me this particular PDF file full screen?",
+    ):
+        assert match_last_file(text) == pdf, text
+    assert match_last_file("open the picture") == LastFile("image", False, "the")
+    assert match_last_file("put it in full screen") == LastFile("file", True, "it")
+    for text in ("open the PDF about concerts", "open that PDF in Chrome", "open that PDF and print it", "put that file", "open the last page", "send that PDF to Neel"):
+        assert match_last_file(text) is None, text

@@ -214,3 +214,40 @@ async def test_rest_of_turn_is_skipped_after_failure():
     agent.executor.execute = execute
     res = await agent.run("write hello", mode=Mode.DRIVE)
     assert ran == ["type"] and not res.ok
+
+
+def test_that_pdf_is_opened_without_the_model(tmp_path):
+    import asyncio
+    import time
+
+    from skydive.brain.loop import BrainAgent
+    from skydive.config import Config
+    from skydive.memory import files_of
+    from skydive.types import Mode
+
+    pdf, other, old = tmp_path / "docs" / "Events Dec 23.pdf", tmp_path / "docs" / "b.pdf", tmp_path / "docs" / "c.png"
+    pdf.parent.mkdir()
+    for f in (pdf, other, old):
+        f.write_text("x")
+    steps = [f'run "make" -> {pdf} written', f'view "{other}" page 1 -> ok']
+    assert files_of(steps, "Saved Events Dec 23.pdf in docs.", 0) == [str(pdf)]
+    assert files_of(steps[1:], "Looked at it.", time.time() + 60) == [str(other)]
+    assert files_of(["run \"ls\" -> /no/such/file.pdf"], "", 0) == []
+
+    agent = BrainAgent(Config(provider="fake:demo", confirmations=False), fake=True)
+
+    def ask(text):
+        res = asyncio.run(agent.run(text, mode=Mode.DRIVE))
+        return res.instant and res.steps_executed
+
+    agent.memory.record("make a pdf", "ok", ok=True, files=[str(pdf)])
+    agent.memory.record("play music", "ok", ok=True)
+    assert f"file: {pdf}" in "\n".join(agent.memory.context_lines())
+    got = ask("Now open that particular PDF in fullscreen")
+    assert got and got[0].startswith(f'open "{pdf}"') and got[1].startswith("press f11 -> OK")
+    assert agent.memory.last_file("file", "it") == str(pdf)  # opened just now
+    agent.memory.record("make another", "ok", ok=True, files=[str(other)])
+    assert agent.memory.last_file("pdf", "the") == "" and agent.memory.last_file("pdf", "that") == str(other)
+    agent.memory.record("two at once", "ok", ok=True, files=[str(pdf), str(other)])
+    assert agent.memory.last_file("pdf", "that") == ""  # which one?
+    assert agent.memory.last_file("image", "that") == ""

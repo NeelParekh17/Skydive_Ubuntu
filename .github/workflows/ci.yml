@@ -149,7 +149,9 @@ jobs:
           "$RUNNER_TEMP/app/bin/pip" install --upgrade pip
           "$RUNNER_TEMP/app/bin/pip" install ".[gui]"
           "$RUNNER_TEMP/app/bin/pip" freeze --exclude skydive-ubuntu | grep -v '^skydive' > req.txt
-          pip-audit -r req.txt --no-deps --disable-pip
+          # CVE-2026-137940: a crash in Pillow's ImageMath, which TuxDive does not use. No fixed Pillow is out yet:
+          # remove this once there is a release after 13.0.0
+          pip-audit -r req.txt --no-deps --disable-pip --ignore-vuln CVE-2026-137940
 
   codeql:
     name: code security (CodeQL)

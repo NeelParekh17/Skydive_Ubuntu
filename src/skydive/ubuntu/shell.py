@@ -37,7 +37,8 @@ def launch_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 RUN_TIMEOUT_S = 120.0
 ADMIN_TIMEOUT_S = 1800.0  # installs are slow, and apt must not be cut off halfway
-MAX_OUTPUT_CHARS = 2500
+MAX_OUTPUT_CHARS = 16_000  # with less, a model reads the same file again and again to see the part that was cut
+HEAD_CHARS = 10_000
 MAX_READ_BYTES = 1_000_000
 
 # Commands that only look at names and status. Anything that prints file contents is not here,
@@ -48,14 +49,21 @@ _SHELL_META = re.compile(r"[;|<>`$(){}\n\\*?!#]|(?<!&)&(?!&)")
 _ADMIN = re.compile(r"\b(?:sudo|pkexec|doas)\b")
 # sudo runs this to get the password, because the command has no terminal. It gives the saved password once to each
 # sudo process; if there is none, or that sudo asks again because it was wrong, the user is asked in a window.
+# With nobody at the computer the window closes again, so that a long task goes on without administrator rights.
 ASKPASS_TITLE = "TuxDive: administrator password"
+ASKPASS_WAIT_S = 120
 _ASKPASS = f"""#!/bin/sh
 saved="$SKYDIVE_SUDO_DIR/password"
 if [ -n "$SKYDIVE_SUDO_DIR" ] && [ -f "$saved" ] && [ ! -e "$saved.$PPID" ]; then
     : > "$saved.$PPID"
     exec cat "$saved"
 fi
-exec zenity --password --title="{ASKPASS_TITLE}" 2>/dev/null
+unanswered="$SKYDIVE_SUDO_DIR/unanswered"
+[ -n "$SKYDIVE_SUDO_DIR" ] && [ -e "$unanswered" ] && exit 1
+zenity --password --title="{ASKPASS_TITLE}" --timeout={ASKPASS_WAIT_S} 2>/dev/null
+code=$?
+[ "$code" = 5 ] && [ -n "$SKYDIVE_SUDO_DIR" ] && : > "$unanswered"
+exit "$code"
 """
 _TERMINALS = re.compile(r"terminal|konsole|kitty|alacritty|tilix|xterm|wezterm|terminator|ptyxis|ghostty", re.I)
 
@@ -161,12 +169,18 @@ async def run_shell(
     password = await asyncio.to_thread(keyring_get, SUDO_KEY) if env else None
     # The runtime folder is in memory and only this user can open it
     with tempfile.TemporaryDirectory(prefix="skydive-", dir=os.environ.get("XDG_RUNTIME_DIR") or None) as folder:
+        if env:
+            env["SKYDIVE_SUDO_DIR"] = folder
         if password:
             file = Path(folder) / "password"
             file.touch(0o600)
             file.write_text(password + "\n")
-            env["SKYDIVE_SUDO_DIR"] = folder
         ok, msg = await _run(command, env, should_stop, timeout_s or ADMIN_TIMEOUT_S, opened_window)
+        if (Path(folder) / "unanswered").exists():
+            msg += (
+                f"\n(nobody typed the administrator password within {ASKPASS_WAIT_S} s, so sudo did not run: "
+                "do this without sudo, or say in done what still needs it)"
+            )
     return ok, msg.replace(password, "[REDACTED]") if password else msg
 
 
@@ -226,7 +240,11 @@ async def _run(
         data += out_file.read()
     out = redact(data.decode("utf-8", errors="replace")).strip()
     if len(out) > MAX_OUTPUT_CHARS:
-        out = out[:800] + "\n... (cut) ...\n" + out[-(MAX_OUTPUT_CHARS - 800) :]
+        cut = len(out) - MAX_OUTPUT_CHARS
+        out = (
+            f"{out[:HEAD_CHARS]}\n... ({cut} characters cut here; to see them, print only that part) ...\n"
+            f"{out[-(MAX_OUTPUT_CHARS - HEAD_CHARS) :]}"
+        )
     if proc.returncode != 0:
         return False, f"exit code {proc.returncode}: {out or 'no output'}"
     return True, out or "(finished, no output)"

@@ -13,11 +13,12 @@ import re
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .apps import is_own_name
+from .apps import is_own_name, list_running_windows
 from .atspi import window_origin_wayland
 from .env import is_wayland
 from ..types import ElementTable, UIElement
@@ -104,6 +105,7 @@ class AgentDesktopBridge:
         self.fake = fake
         self.binary = None if fake else find_agent_desktop_bin()
         self._table_seq = 0
+        self._target: tuple[Any, tuple[str, int, str]] | None = None  # the window read last, and what it was known by
 
     @property
     def available(self) -> bool:
@@ -171,6 +173,15 @@ class AgentDesktopBridge:
             and not str(w.get("title") or "").startswith("Skydive Ubuntu")
             and not is_own_name(str(w.get("app_name") or ""))
         ]
+
+    @staticmethod
+    def _xids(pid: int) -> tuple[int, ...]:
+        """The windows of this process if it has a single one, else (): which one is in front may change."""
+        try:
+            xids = tuple(w.xid for w in list_running_windows() if w.pid == pid)
+        except Exception:
+            return ()
+        return xids if len(xids) == 1 else ()
 
     def has_pid(self, pid: int) -> bool:
         """True if `pid` exposes at least one accessible window on the AT-SPI bus."""
@@ -242,9 +253,19 @@ class AgentDesktopBridge:
         if self.fake or not self.binary:
             return ElementTable(table_id=self._table_seq)
 
-        target_app, target_pid, target_wid = self.pick_target_window(app_name, pid=pid, title=window_title)
+        # Listing all windows takes 0.2 s. While the app still has the same windows, the last answer holds
+        key = (pid, window_title, self._xids(pid)) if pid and not app_name.strip() else None
+        if key and key[2] and self._target and self._target[0] == key:
+            target_app, target_pid, target_wid = self._target[1]
+        else:
+            target_app, target_pid, target_wid = self.pick_target_window(app_name, pid=pid, title=window_title)
+            self._target = (key, (target_app, target_pid, target_wid)) if key and target_app else None
         if not target_app:
             return ElementTable(table_id=self._table_seq)
+        # Open menus are looked up meanwhile: one after the other, the two take 0.25 s longer
+        pool = ThreadPoolExecutor(1)
+        open_surfaces = pool.submit(self.list_surfaces, target_app)
+        pool.shutdown(wait=False)
 
         snap_args = [
             "snapshot",
@@ -262,6 +283,7 @@ class AgentDesktopBridge:
         else:
             resp = self._run_json(snap_args, timeout=4.5)
         if not resp or not resp.get("ok"):
+            self._target = None
             return ElementTable(table_id=self._table_seq)
 
         payload = resp.get("data") or {}
@@ -407,7 +429,7 @@ class AgentDesktopBridge:
         # If the app currently presents an open menu surface (GTK popover, QMenuBar menu, etc.),
         # snapshot that menu first so its live menu items appear at the top of the element table.
         has_open_menu = False
-        surfaces = self.list_surfaces(target_app)
+        surfaces = open_surfaces.result()
         if any(s.get("type") == "menu" for s in surfaces):
             menu_resp = self._run_json(
                 ["snapshot", "--app", target_app, "--surface", "menu", "--compact", "--include-bounds"],

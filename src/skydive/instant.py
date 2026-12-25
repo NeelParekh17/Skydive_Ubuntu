@@ -83,6 +83,14 @@ _PAGE_EDGE = re.compile(
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
+_FULL_SCREEN = re.compile(
+    r"^(?:(?P<leave>exit|leave|close|end|get\s+out\s+of|go\s+out\s+of)\s+(?:the\s+)?full[\s-]?screen(?:\s+mode)?"
+    r"|(?:(?:put|make|show|open|view|turn)\s+(?:it|this|that|(?:this|the)\s+(?P<what>window|browser|page|pdf|document|file|terminal))\s+"
+    r"(?:(?:in|on|to|into)\s+)?|go\s+(?:to\s+)?|enter\s+)?(?:a\s+|the\s+)?full[\s-]?screen(?:\s+mode)?)$",
+    re.I,
+)
+# Here F11 is full screen. In a browser "it" may be the video on the page, so there the window must be named
+_F11_APPS = re.compile(r"document viewer|evince|papers|image viewer|\beog\b|loupe|terminal|text editor|gedit", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)|"
@@ -268,6 +276,53 @@ class Intent:
     pages: float = 0.0
 
 
+FILE_KINDS = {
+    "pdf": "pdf",
+    "image": "png jpg jpeg webp gif bmp tiff svg",
+    "video": "mp4 mkv webm mov avi",
+    "document": "pdf doc docx odt rtf txt md",
+    "spreadsheet": "xls xlsx ods csv tsv",
+    "presentation": "ppt pptx odp",
+}
+FILE_KINDS["file"] = " ".join(FILE_KINDS.values())
+_KIND_NAMES = {"picture": "image", "photo": "image", "screenshot": "image", "doc": "document", "sheet": "spreadsheet", "slides": "presentation"}
+_LAST_FILE = re.compile(
+    r"(?:(?:hey|ok|okay|okie|now|so|then|and|just|please|(?:can|could)\s+you)[\s,]+)*"
+    r"(?P<verb>open|show(?:\s+me)?|view|display|put)\s+(?:up\s+)?"
+    r"(?:(?P<it>it)|(?P<ref>this|that|the|my)(?P<adj>(?:\s+(?:particular|same|last|latest|newest|new|recent))*)\s+"
+    rf"(?P<kind>{'|'.join([*FILE_KINDS, *_KIND_NAMES])})(?:\s+file)?)"
+    r"(?P<made>\s+(?:(?:that|which)\s+)?(?:you|we|i)\s+(?:have\s+)?(?:just\s+)?(?:created|made|generated|saved|wrote)(?:\s+(?:just\s+now|now|last|earlier|for\s+me))?)?"
+    r"(?:\s+again)?(?P<full>(?:\s+(?:in|on|to|into))?(?:\s+(?:a|the))?\s+full[\s-]?screen(?:\s+mode)?)?(?:\s+(?:now|please))*",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class LastFile:
+    kind: str  # a key of FILE_KINDS
+    full: bool  # in full screen
+    ref: str  # it: the last request must be about it | this: may be something on the screen | that | the: must be the only one
+
+
+def match_last_file(text: str) -> LastFile | None:
+    """ "Open that PDF in full screen": a file of an earlier request, named only by its kind. Any other word that says
+    which file is meant is left to the model."""
+    m = _LAST_FILE.fullmatch(" ".join(text.split()).rstrip(" .!?"))
+    if m is None or (m["verb"].lower() == "put" and not m["full"]):
+        return None
+    if m["it"]:
+        return LastFile("file", bool(m["full"]), "it")
+    kind = m["kind"].lower()
+    ref = m["ref"].lower()
+    if m["made"] or m["adj"].strip():
+        ref = "that"
+    return LastFile(_KIND_NAMES.get(kind, kind), bool(m["full"]), "the" if ref == "my" else ref)
+
+
+def f11_is_full_screen(app_name: str) -> bool:
+    return bool(_F11_APPS.search(app_name or ""))
+
+
 def _unquote_simple(s: str) -> str | None:
     s = s.strip()
     if len(s) >= 2 and ((s[0] == s[-1] and s[0] in "\"'") or (s[0] == "“" and s[-1] == "”")):
@@ -407,6 +462,13 @@ def match_instant(
     if m_zm := _ZOOM.fullmatch(s):
         key = "equal" if m_zm.group(1).lower() == "in" else "minus"
         return Intent("press", keys=("control", key))
+
+    # Full screen. `text` tells the caller which state is wanted, because F11 only switches between the two
+    if m_fs := _FULL_SCREEN.fullmatch(s):
+        window = (m_fs.group("what") or "").lower() in {"window", "browser", "page"}
+        if _F11_APPS.search(app_name or "") or (window and is_browser(app_name)):
+            return Intent("press", keys=("f11",), text="leave full screen" if m_fs.group("leave") else "full screen")
+        return None
 
     # Common shortcuts (browser-guarded except undo)
     if m_sh := _SHORTCUT_RX.fullmatch(s):

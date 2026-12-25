@@ -86,3 +86,23 @@ def test_the_user_is_heard_over_a_reply_with_hardly_any_echo():
         assert np.mean(alone) < 0.05
         _, heard = _run(_room(played, gain) + room + user, played)
         assert np.mean(heard[int(5.1 * frame) : int(6.9 * frame)]) > 0.6
+
+
+def test_the_room_is_learned_within_a_short_reply():
+    """The first filter needed about 8 s, longer than most replies, so TuxDive answered its own voice."""
+    played = _talk(3, 1)
+    mic = _room(played, 0.8) + np.random.default_rng(4).standard_normal(len(played)) * 0.004
+    out, heard = _run(mic, played)
+    late = slice(int(1.5 * 16000), len(out))
+    assert np.mean(out[late] ** 2) < 0.1 * np.mean(mic[late] ** 2)
+    assert np.mean(heard) < 0.05
+
+
+def test_gaps_between_words_in_a_noisy_room_are_not_the_user():
+    """With the filter trained, the noise of the room between two words was taken for the user."""
+    played = _talk(8, 1)
+    played[(np.arange(len(played)) // 3200) % 3 == 2] = 0.0  # a gap of 0.2 s after every 0.4 s
+    played = np.concatenate([np.zeros(16000), played])
+    noise = np.random.default_rng(4).standard_normal(len(played)) * 0.014
+    _, heard = _run(_room(played, 0.7) + noise, played)
+    assert np.mean(heard[40:]) < 0.05

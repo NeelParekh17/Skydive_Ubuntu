@@ -15,7 +15,7 @@ sudo apt install -y \
   gir1.2-gstreamer-1.0 gstreamer1.0-pipewire \
   xdg-desktop-portal xdg-desktop-portal-gnome \
   gnome-keyring libsecret-1-0 \
-  speech-dispatcher espeak-ng \
+  speech-dispatcher espeak-ng poppler-utils \
   gnome-shell-extension-appindicator
 ```
 

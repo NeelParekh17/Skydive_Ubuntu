@@ -29,6 +29,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any, Union
+from urllib.parse import unquote as url_unquote
 
 from .types import ElementTable, UIElement
 from .ubuntu.keys import MODIFIERS, normalize_key, parse_combo
@@ -64,6 +65,7 @@ VERBS = (
             "release",
             "wait",
             "inspect",
+            "view",
             "say",
             "done",
             "task",
@@ -103,7 +105,7 @@ VERB_ALIASES: dict[str, str] = {
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_OPEN_CHARS = 240
-MAX_RUN_CHARS = 4_000
+MAX_RUN_CHARS = 20_000  # a script that fills in a document easily has 5,000
 MAX_LABEL_CHARS = 160
 MAX_ANSWER_CHARS = 4_000
 MIN_COPY_PX = 8
@@ -512,6 +514,13 @@ def parse_line(
             return bad(f"run needs a command of 1-{MAX_RUN_CHARS} chars")
         return Command("run", {"text": text}, raw, index)
 
+    # view "~/scan.pdf" page 2
+    if verb == "view":
+        m_view = re.fullmatch(r"(\"[^\"]+\"|'[^']+'|\S+)(?:\s+(?:page\s+)?(\d{1,4}))?", rest)
+        if not m_view or m_view[2] == "0":
+            return bad('view needs a picture or PDF: view "~/scan.pdf" page 2')
+        return Command("view", {"text": unquote(m_view[1]), "page": int(m_view[2] or 1)}, raw, index)
+
     # close W2 | close "window name"
     if verb == "close":
         text = unquote(rest).strip()
@@ -549,6 +558,8 @@ def parse_line(
                 browser_target = unquote(m_in.group(2))
             if not text.strip() or len(text) > MAX_OPEN_CHARS:
                 return bad(f"open needs an app, folder, or URL (1-{MAX_OPEN_CHARS} chars)")
+            if text.strip().lower().startswith("file:///"):
+                text = url_unquote(text.strip()[7:])  # the same as opening it by its path
             # Block dangerous URI schemes
             low_t = text.strip().lower()
             if ":" in low_t and not (
@@ -687,7 +698,7 @@ def parse_line(
     return None
 
 
-MAX_HELD_LINES = 80
+MAX_HELD_LINES = 400
 _OPENS_TEXT = re.compile(r'\s*(?:run|type(?:\s+#\d+)?|answer|delegate\s+"\w+")\s+"')
 _STARTS_COMMAND = re.compile(r'\s*([a-z]+)(?:\s+["#\dW]|\s*$)')
 

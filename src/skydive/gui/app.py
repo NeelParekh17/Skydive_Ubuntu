@@ -25,7 +25,7 @@ from ..audio.handsfree import (
 )
 from ..audio.recorder import MicRecorder, playback_command
 from ..audio.stt import get_stt
-from ..audio.spoken import asks_user, spoken_result
+from ..audio.spoken import asks_user, spoken_reason, spoken_result
 from ..audio.tts import LocalSpeaker, preload_tts
 from ..brain.loop import BrainAgent, RunCallbacks
 from ..chat_store import ChatMessage
@@ -598,6 +598,7 @@ class SkydiveDesktopApp:
             is_complete=self.voice.complete,
             on_level=lambda lvl: self.voice.listening and self.bridge.voice_level.emit(lvl),
             on_speech_start=(self.speaker.interrupt if barge_in else None),  # the user talks: be quiet and listen
+            is_quiet=self.voice.is_quiet,  # but not for a voice in the background
             on_nothing=self.speaker.resume,  # it was only a noise
             own_speech=lambda: self.speaker.text if self.speaker.speaking else "",
             own_audible=lambda: self.speaker.audible,
@@ -678,6 +679,7 @@ class SkydiveDesktopApp:
         if is_stop(text) and not self._running and time.monotonic() - self._stop_spotted_at < SAME_STOP_S:
             self._note_voice("same-stop", text, stt_ms)
             return  # it has ended the task already; a second one would end the conversation too
+        in_conversation = self.voice.listening
         action, said = self.voice.route(
             text,
             busy=self._running,
@@ -689,6 +691,8 @@ class SkydiveDesktopApp:
         self._note_voice(action, text, stt_ms)
         if action in {"ignore", "quiet", "unsure"}:
             self.speaker.resume()  # a cough or a stray word must not end an answer halfway
+        elif action != "stop" and self.speaker.speaking:
+            self.speaker.interrupt()  # said too quietly to silence it at once, but it was for TuxDive
         if action in {"ignore", "quiet"}:
             return  # not for TuxDive: dropped, never logged
         if not self._one_shot and screen_locked():
@@ -704,7 +708,7 @@ class SkydiveDesktopApp:
         elif action in {"yes", "no"}:
             self.confirm_pill.answer(action == "yes")
         elif action == "stop":
-            self._voice_stop()
+            self._voice_stop(in_conversation and is_stop(text))  # "that's all" and "goodbye" do end it
         elif action == "ask":
             self._show_armed(f"“{said[:40]}”: yes or no?")
             self._speak_when_quiet(ASK, force=True)
@@ -752,15 +756,20 @@ class SkydiveDesktopApp:
 
     def _ui_stop_spotted(self) -> None:
         self._stop_spotted_at = time.monotonic()
-        self._voice_stop()
+        self._voice_stop(self.voice.listening)
 
-    def _voice_stop(self) -> None:
-        """Said "stop": silence at once, and the running task ends."""
+    def _voice_stop(self, in_conversation: bool = False) -> None:
+        """Said "stop": silence at once, and the running task ends. The conversation goes on if there was something to
+        stop, be it a task or an answer being read; a "stop" in silence ends it."""
         spoken_task = self._voice_task
+        only_silence = in_conversation and not self._running and not self._one_shot and self.speaker.unfinished
         self.voice.disarm()
         self.emergency_stop()
         self._voice_task = spoken_task and self._running  # "stop" ends the task, not the conversation
         self._ui_voice_timeout("")
+        if only_silence and self.listener is not None and self.config.hands_free and self.config.follow_up_seconds > 0:
+            self.voice.follow(self.config.follow_up_seconds)
+            self._show_armed("Listening for your next request…")
 
     def _voice_command(self, text: str, stt_ms: float) -> None:
         self.popover.add_log(f"Voice ({stt_ms:.0f} ms): “{text}”")
@@ -897,7 +906,7 @@ class SkydiveDesktopApp:
     ) -> None:
         self.confirm_pill.ask(cmd_desc, reason, resolve_cb, timeout_s=60, anchor=anchor, preview=preview)
         if self.listener is not None and self.config.hands_free:
-            self._speak_when_quiet(f"{reason[:280]} {ASK}", force=True, still=lambda: self.confirm_pill.waiting)
+            self._speak_when_quiet(f"{spoken_reason(reason)} {ASK}", force=True, still=lambda: self.confirm_pill.waiting)
 
     def _ui_run_finished(self, ok: bool, summary: str, answer_text: str) -> None:
         self._running = self._chatting = False

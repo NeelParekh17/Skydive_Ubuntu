@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -167,7 +168,8 @@ class UIElement:
             return False
         return self.x <= sx <= self.x + self.width and self.y <= sy <= self.y + self.height
 
-    def to_prompt_line(self, *, show_ancestor: bool = False) -> str:
+    def to_prompt_line(self, *, show_ancestor: bool = False, place: Callable[[int, int], tuple[int, int]] | None = None) -> str:
+        """One line for the model. `place` turns the position on the desktop into the coordinates the model writes."""
         parts = [f"#{self.id}", self.normalized_role]
         title = self.title.strip()
         label = self.label.strip()
@@ -219,7 +221,7 @@ class UIElement:
         elif self.dialog:
             parts.append(f'(in open dialog "{self.dialog[:40]}")')
         if self.width > 0 and self.height > 0:
-            cx, cy = self.center
+            cx, cy = place(*self.center) if place else self.center
             parts.append(f"@({cx},{cy})")
         return " ".join(parts)
 
@@ -312,7 +314,7 @@ class ElementTable:
             items,
         )
 
-    def format_for_prompt(self, max_items: int = 90) -> str:
+    def format_for_prompt(self, max_items: int = 90, *, place: Callable[[int, int], tuple[int, int]] | None = None) -> str:
         if not self.elements and not self.static_texts:
             return ""
         # Flag duplicate (role, name) pairs so their ancestor context is displayed
@@ -340,7 +342,7 @@ class ElementTable:
                 lines.append("Visible text: " + " | ".join(shown))
         for el in ordered:
             dup = counts.get((el.normalized_role, el.display_name.lower()), 0) > 1
-            lines.append(el.to_prompt_line(show_ancestor=dup))
+            lines.append(el.to_prompt_line(show_ancestor=dup, place=place))
         return "\n".join(lines)
 
     def __len__(self) -> int:

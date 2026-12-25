@@ -612,3 +612,27 @@ async def test_loop_escalates_when_screen_changes_but_tree_stays_unchanged(monke
     assert res.ok is True
     # Turn 1 was tree-only (0 images); Turn 2 saw screen changed + tree unchanged -> escalated to 1 screenshot!
     assert provider.images_per_turn == [0, 1]
+
+
+def test_the_list_of_windows_is_read_again_only_when_they_changed(monkeypatch):
+    from types import SimpleNamespace
+
+    from skydive.ubuntu import agent_desktop as module
+
+    b = AgentDesktopBridge()
+    b.binary = "/usr/bin/agent-desktop"
+    listed, xids = [], [7]
+    window = {"app_name": "evince", "pid": 42, "id": "w1", "title": "A", "visible": True, "is_focused": True}
+    monkeypatch.setattr(b, "list_windows", lambda: listed.append(1) or [window])
+    monkeypatch.setattr(b, "list_surfaces", lambda _app: [])
+    monkeypatch.setattr(b, "_run_json", lambda args, **_kw: {"ok": True, "data": {"app": "evince", "tree": {"role": "window"}}})
+    monkeypatch.setattr(module, "list_running_windows", lambda: [SimpleNamespace(pid=42, xid=x) for x in xids])
+    b.snapshot(pid=42, window_title="A")
+    b.snapshot(pid=42, window_title="A")
+    assert len(listed) == 1
+    b.snapshot(pid=42, window_title="B")
+    assert len(listed) == 2
+    xids.append(8)  # a dialog
+    b.snapshot(pid=42, window_title="B")
+    b.snapshot(pid=42, window_title="B")
+    assert len(listed) == 4

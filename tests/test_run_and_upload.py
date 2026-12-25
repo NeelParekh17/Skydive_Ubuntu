@@ -245,3 +245,23 @@ async def test_saved_sudo_password_is_given_once_per_sudo_and_never_shown(tmp_pa
     ok, out = await run_shell("sudo a; sudo b | cat; cat $SKYDIVE_SUDO_DIR/password")
     assert ok and out.split("\n") == ["accepted", "window", "accepted", "window", "[REDACTED]"]
     assert not list(tmp_path.glob("skydive-*"))  # removed afterwards
+
+
+@pytest.mark.asyncio
+async def test_a_password_window_nobody_answers_does_not_hold_up_the_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr("skydive.ubuntu.shell.keyring_get", lambda _key: None)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {
+        "zenity": f'echo "$@" >> {tmp_path}/windows; exit 5',  # what zenity returns when its time is up
+        "sudo": "$SUDO_ASKPASS",
+    }.items():
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    ok, out = await run_shell("sudo a 2>/dev/null; sudo b || echo without")
+    assert ok and out.startswith("without") and "nobody typed the administrator password" in out
+    windows = (tmp_path / "windows").read_text().splitlines()
+    assert len(windows) == 1 and "--timeout=120" in windows[0]  # the second sudo does not ask again

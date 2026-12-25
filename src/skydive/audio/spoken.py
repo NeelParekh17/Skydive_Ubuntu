@@ -44,6 +44,13 @@ def speakable(text: str) -> str:
     return " ".join(s.split())
 
 
+def spoken_reason(reason: str) -> str:
+    """Why TuxDive asks, without the shell command: that is on screen, and its echo was taken for a request."""
+    if reason.startswith("dangerous shell command"):
+        return "This shell command could be dangerous. It is on the screen."
+    return _clip(speakable(reason), 120)
+
+
 def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+", text) if re.search(r"\w", s)]
 

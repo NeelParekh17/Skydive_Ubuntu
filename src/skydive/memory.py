@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 
+from .instant import FILE_KINDS
 from .notes import sanitize_note
 from .secrets import redact
 
@@ -26,6 +27,24 @@ _REMEMBER = re.compile(r"(?:please\s+)?remember\s+(?:that\s+)?(?P<fact>.+)", re.
 _FORGET = re.compile(r"(?:please\s+)?forget\s+(?:about\s+|that\s+)?(?P<what>.+)", re.I | re.S)
 _RECALL = re.compile(r"what\s+(?:do|did)\s+(?:you|i)\s+(?:remember|ask\s+you\s+to\s+remember)(?:\s+about\s+me)?", re.I)
 _CREDENTIAL = re.compile(r"\b(?:password|passcode|pin|otp|cvv|secret\s+key|api\s+key)\b", re.I)
+
+
+_PATH = re.compile(r"(?:~|/)[^\s\"'`<>|;:*?]*/[^\"'`<>|;:*?\n]*?\.[A-Za-z0-9]{2,5}\b")
+_EXTENSIONS = frozenset(FILE_KINDS["file"].split())
+
+
+def files_of(steps: list[str], summary: str, since: float) -> list[str]:
+    """The files a request was about: those its summary names, else those it made, else those it opened."""
+    found: dict[str, str] = {}  # path -> the step it was seen in
+    for text in (*steps, summary):
+        for p in _PATH.findall(text):
+            path = os.path.expanduser(p)
+            if path.rpartition(".")[2].lower() in _EXTENSIONS and os.path.isfile(path):
+                found[os.path.normpath(path)] = text
+    named = [p for p in found if os.path.basename(p) in summary]
+    made = [p for p in found if not p.startswith("/tmp/") and os.path.getmtime(p) >= since]
+    opened = [p for p, step in found.items() if step.startswith(("open ", "view "))]
+    return [p for p in (named or made or opened)[-3:] if redact(p) == p and len(p) <= 300]
 
 
 class MemoryStore:
@@ -58,13 +77,14 @@ class MemoryStore:
             json.dump(self._data, f, indent=2, ensure_ascii=False)
         tmp.replace(self.path)
 
-    def record(self, task: str, summary: str, *, ok: bool, opened: list[str] | None = None) -> None:
+    def record(self, task: str, summary: str, *, ok: bool, opened: list[str] | None = None, files: list[str] | None = None) -> None:
         entry = {
             "ts": time.time(),
             "task": sanitize_note(redact(task)),
             "result": sanitize_note(redact(summary)),
             "ok": ok,
             "opened": [redact(o)[:300] for o in (opened or [])[-4:]],
+            "files": files or [],
         }
         with self._lock:
             data = self._load()
@@ -115,6 +135,20 @@ class MemoryStore:
             recent = list(self._load()["recent"])
         return [r for r in recent if t - float(r.get("ts") or 0) <= RECENT_WINDOW_S]
 
+    def last_file(self, kind: str, ref: str) -> str:
+        """The one file that "that PDF" can mean, or "" if none or several fit. See `LastFile.ref`."""
+        wanted = set(FILE_KINDS[kind].split())
+        recent = self.recent_entries()
+        per_request = [[f for f in r.get("files") or [] if f.rpartition(".")[2].lower() in wanted] for r in recent]
+        if ref == "it":
+            per_request = per_request[-1:]
+        fits = [set(files) for files in per_request if files]
+        if not fits:
+            return ""
+        meant = set().union(*fits) if ref == "the" else fits[-1]
+        path = next(iter(meant)) if len(meant) == 1 else ""
+        return path if os.path.isfile(path) else ""
+
     def context_lines(self, now: float | None = None) -> list[str]:
         """Memory formatted for a model prompt."""
         t = time.time() if now is None else now
@@ -134,4 +168,5 @@ class MemoryStore:
                     f'  - {mins} min ago: "{r.get("task", "")}" -> {"OK" if r.get("ok") else "FAILED"}: {r.get("result", "")}'
                 )
                 lines += [f"      {o}" for o in r.get("opened") or []]
+                lines += [f"      file: {f}" for f in r.get("files") or []]
         return lines

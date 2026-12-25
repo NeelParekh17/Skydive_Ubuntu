@@ -155,3 +155,19 @@ def test_wait_ends_with_a_download_or_a_stop():
 )
 def test_a_wait_the_user_asked_for_is_kept(task, exact):
     assert bool(_ASKS_TO_WAIT.search(task)) is exact
+
+
+def test_a_second_wait_is_long_only_if_the_first_was_cut_short(monkeypatch):
+    import asyncio
+
+    from skydive.commands import parse_line
+    from skydive.types import Frame, Mode
+    from skydive.ubuntu.atspi import AtspiBridge
+    from skydive.ubuntu.executor import UbuntuExecutor
+
+    ex = UbuntuExecutor(capturer=ScreenCapturer(fake=True), atspi=AtspiBridge(fake=True), fake=True)
+    ex.fake, ex.short_waits = False, True
+    for why in ("the screen changed", ""):
+        monkeypatch.setattr(ex, "_wait_for_change", lambda *_a, why=why, **_k: why, raising=False)
+        asyncio.run(ex._execute(parse_line("wait 2000"), mode=Mode.DRIVE, frame=Frame(jpeg=b"", width=10, height=10)))
+        assert ex.wait_cut_short is bool(why)
