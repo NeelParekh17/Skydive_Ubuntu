@@ -4,6 +4,10 @@ All notable changes to **TuxDive** (called Skydive Ubuntu up to 0.2.3) are docum
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-25
+
+**Install on Ubuntu 24.04:** download `skydive-ubuntu_0.2.5_amd64.deb` below, then run `sudo apt install ./skydive-ubuntu_0.2.5_amd64.deb`. It downloads Python packages, so this takes a few minutes. If TuxDive already runs, click "Update now" in the app instead. If you installed TuxDive after 2026-12-22 and it does not start, installing this version repairs it.
+
 ### Added
 - **TuxDive can look at a picture file or a PDF page directly** (`view "~/scan.pdf" page 2`), without opening a window for it. Like reading a file with `run`, this asks first if confirmations are on, and is off in Guide and Private mode. PDF pages need `pdftoppm` (package `poppler-utils`).
 

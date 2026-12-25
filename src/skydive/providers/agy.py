@@ -418,6 +418,7 @@ class AgyProvider:
         prompt = build_content(messages, images)
         for attempt in range(2):
             emitted = was_running = False
+            agy: _Agy | None = None
             try:
                 agy, was_running = await self._take()
                 async for delta in self._ask(agy, prompt):
@@ -429,6 +430,8 @@ class AgyProvider:
                 return
             except (ProviderError, OSError) as exc:
                 self._drop()  # what went wrong may have left it in a bad state
+                if agy is not None:
+                    await agy.end()  # until it is really gone
                 # An idle process may have gone stale, so ask a fresh one, once
                 if emitted or attempt or not was_running or is_usage_limit(exc) or is_self_tool_abort(exc):
                     if isinstance(exc, ProviderError):

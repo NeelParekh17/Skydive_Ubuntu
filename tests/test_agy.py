@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import subprocess
 import sys
@@ -179,10 +180,12 @@ def test_the_users_own_folder_is_used_if_ours_does_not_work(stub_agy, why):
     assert ["--gemini-dir" in x for x in (stub_agy / "argv").read_text().splitlines()] == [True, False, False]
 
 
+# Each loop ends with its process still running, as this is about; Python complains when it cleans those up
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_prewarming_again_on_a_new_event_loop_starts_a_new_process(stub_agy):
     p = AgyProvider()
 
-    async def go():
+    async def go(p):
         await p.prewarm()
         first = await _ask(p)
         agy = p._agy
@@ -190,7 +193,9 @@ def test_prewarming_again_on_a_new_event_loop_starts_a_new_process(stub_agy):
         assert p._agy is agy  # still the same one
         return first + await _ask(p)
 
-    assert asyncio.run(go()) and asyncio.run(go())
+    assert asyncio.run(go(p)) and asyncio.run(go(p))
+    del p
+    gc.collect()  # here, not during a later test
 
 
 def test_errors_surface_without_prewarming(stub_agy):
