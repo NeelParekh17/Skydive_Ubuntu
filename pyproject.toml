@@ -30,7 +30,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gui = [
-  "PyQt5>=5.15.0,<6.0.0",
+  "PyQt5>=5.15.0,<6.0.0,!=5.15.12",  # 5.15.12 crashes as soon as an app starts
   "onnx-asr>=0.13.0",
   "onnxruntime>=1.20.0",
   "faster-whisper>=1.0.0,<2.0.0",

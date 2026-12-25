@@ -18,6 +18,7 @@ All notable changes to **TuxDive** (called Skydive Ubuntu up to 0.2.3) are docum
 - Up to 16,000 characters of a command's output reach the model (before: 2,500), and scripts may have 20,000 characters (before: 4,000).
 
 ### Fixed
+- **New installations crashed at the start.** PyQt5 5.15.12, released on 2026-12-22, crashes as soon as any app starts. TuxDive no longer installs that version.
 - **Reading a web page with a command no longer asks each time.** `curl ... | python3 -c '...'` was taken for running a downloaded script. It still asks if the written-out program could run the download, open files or start other programs.
 - **Spoken questions no longer read shell commands aloud** (they are on the screen), and while one is open only a yes, a no, a correction or "Hey TuxDive" counts. The echo of the command used to be queued as the next request.
 - **"Stop" while an answer is read aloud only silences it.** It also ended the conversation, so the next request needed "Hey TuxDive" again. To end the conversation, say "stop" once more, "that's all" or "goodbye".
